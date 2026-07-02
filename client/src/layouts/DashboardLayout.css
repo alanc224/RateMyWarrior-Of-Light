@@ -289,3 +289,54 @@
   color: #4a5568;
   text-align: right;
 }
+
+@media (max-width: 768px) {
+    .dashboard-main-area {
+        flex-direction: column;
+    }
+
+    .dashboard-sidebar {
+        width: 100%;
+        min-width: 100%;
+        padding: 1.5rem;
+        border-right: none;
+        border-bottom: 1px solid #1f293d;
+    }
+
+    .dashboard-content {
+        padding: 1.5rem 1rem;
+    }
+
+    .mod-table, .mod-table thead, .mod-table tbody, .mod-table th, .mod-table td, .mod-table tr {
+        display: block;
+    }
+
+    .mod-table thead { display: none; }
+
+    .mod-table tr {
+        background-color: #111622;
+        margin-bottom: 1rem;
+        padding: 1rem;
+        border-radius: 8px;
+        border: 1px solid #1f293d;
+    }
+
+    .mod-table td {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-bottom: 1px solid #1f293d;
+        padding: 0.5rem 0;
+    }
+
+    .mod-table td:last-child {
+        justify-content: center;
+        margin-top: 1rem;
+    }
+    
+    .hide-on-mobile { display: none; }
+}
+
+
+
+
