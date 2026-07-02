@@ -7,7 +7,7 @@ import type { PlayerInfo } from '../types/player';
  */
 export async function searchCharacters(name: string, world: string): Promise<PlayerInfo[]> {
   try {
-    const { data } = await apiClient.get('/characters', {
+    const { data } = await apiClient.get('/api/characters', {
       params: { name, world }
     });
     

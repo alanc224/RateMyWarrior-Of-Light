@@ -1,6 +1,7 @@
 import { useAuth } from '@clerk/clerk-react'; 
 import { useState } from "react";
 import "./Review.css";
+const environment = import.meta.env.VITE_ENVIRONMENT;
 
 interface ReviewProps {
     reviewId: string;
@@ -42,6 +43,7 @@ const Review = ({
     const [downvotes, setDownvotes] = useState(initialDownvotes);
 
     const handleVote = async (type: "up" | "down") => {
+        // System checks to see if user is allowed to upvote/downvote a review.
         if (!isSignedIn) {
             alert("You must be signed in to vote on reviews!");
             return;
@@ -51,6 +53,7 @@ const Review = ({
             alert("You cannot upvote or downvote your own review!");
             return;
         }
+        /* ------------------------------------------------------------------------------ */
 
         let newVote: "up" | "down" | null = type;
 
@@ -68,8 +71,8 @@ const Review = ({
 
         try {
             const token = await getToken({ template: 'api-template' });
-
-            const response = await fetch(`https://ratemywarrioroflight-api.onrender.com/api/reviews/${reviewId}/vote`, {
+            const response = await fetch(`${environment}/api/reviews/${reviewId}/vote`, {
+            // const response = await fetch(`https://ratemywarrioroflight-api.onrender.com/api/reviews/${reviewId}/vote`, {
                 method: "PATCH",
                 headers: {
                     "Content-Type": "application/json",

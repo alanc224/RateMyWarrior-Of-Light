@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useUser, useAuth, useClerk } from '@clerk/clerk-react';
+const environment = import.meta.env.VITE_ENVIRONMENT;
 
 interface Review {
   _id: string;
@@ -23,7 +24,7 @@ export default function UserProfilePage() {
     async function fetchUserReviews() {
         try {
         const token = await getToken({ template: 'api-template' });
-        const response = await fetch('https://ratemywarrioroflight-api.onrender.com/api/reviews/user', {
+        const response = await fetch(`${environment}/api/reviews/user`, {
             headers: { 
             'Authorization': `Bearer ${token}`,
             'Content-Type': 'application/json'

@@ -1,4 +1,4 @@
-require('dotenv').config();
+const dotenv = require('dotenv'); 
 const express = require('express');
 const mongoose = require('mongoose');
 const rateLimit = require('express-rate-limit');
@@ -18,12 +18,13 @@ const StatsModel = require('./Models/Stats');
 const Report = require('./Models/Report');
 const ReviewModel = require('./Models/reviews');
 
+dotenv.config();
+const environment = process.env.ENVIRONMENT
+const external_api = process.env.EXTERNAL_API_PROXY
+
 
 const corsOptions = {
-    origin: [
-        // 'http://localhost:5173', 
-        'https://ratemywarrioroflight.onrender.com'
-    ],
+    origin: [environment,external_api],
     credentials: true,
     allowedHeaders: ['Content-Type', 'Authorization'] 
 };
@@ -67,7 +68,6 @@ const searchLimiter = rateLimit({
     message: { error: "Too many search requests, please try again later." }
 });
 
-const EXTERNAL_API_PROXY = 'https://ffxivapi-proxy.onrender.com';
 const searchCache = new Map(); // search cache
 let totalLookups = 0;
 let cacheHits = 0;
@@ -89,6 +89,7 @@ app.get('/api/characters', searchLimiter, async (req, res) => {
     const characterName = req.query.name;
     const worldName = req.query.world || 'Faerie'; // default to faerie if the request was sent without a world
     const cacheKey = `${worldName}-${characterName}`.toLowerCase();
+    console.log(characterName,worldName)
 
     if (searchCache.has(cacheKey)) {
         incrementStats(true);
@@ -100,7 +101,8 @@ app.get('/api/characters', searchLimiter, async (req, res) => {
     }
 
     try {
-        const proxyUrl = `${EXTERNAL_API_PROXY}/character/search`;
+        const proxyUrl = `${external_api}/character/search`;
+        console.log("With params:", { name: characterName, world: worldName });
         
         const response = await axios.get(proxyUrl, {
             params: { 
@@ -214,7 +216,7 @@ const PORT = process.env.PORT || 5001;
 
 setInterval(async () => {
     try {
-        await axios.get('https://ffxivapi-proxy.onrender.com');
+        await axios.get(`${external_api}`);
     } catch (error) {
         if (error.response) {
             console.log(`Proxy responded with status ${error.response.status}`);

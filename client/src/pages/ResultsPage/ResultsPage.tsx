@@ -4,8 +4,8 @@ import type { PlayerInfo } from '../../types/player';
 import ResultCard from '../../components/ResultCard';
 import { searchCharacters } from '../../services/api';
 import Header from '../../components/Header/Header';
+const environment = import.meta.env.VITE_ENVIRONMENT;
 import './ResultsPage.css';
-
 function ResultsPage() {
   const { category, world, query } = useParams<{ 
     category?: string;
@@ -47,7 +47,7 @@ function ResultsPage() {
       
       const ids = data.map(d => d.id).join(',');        
       
-      const response = await fetch(`https://ratemywarrioroflight-api.onrender.com/api/players/ratings/bulk?ids=${ids}`); // this is the url
+      const response = await fetch(`${environment}/api/players/ratings/bulk?ids=${ids}`); // this is the url
       
       let ratingsData = [];
       if (response.ok) {
@@ -80,7 +80,7 @@ function ResultsPage() {
 
   async function handleCardClick(player: PlayerInfo) {
   try {
-        await fetch('https://ratemywarrioroflight-api.onrender.com/api/players/sync', {
+        await fetch(`${environment}/api/players/sync`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

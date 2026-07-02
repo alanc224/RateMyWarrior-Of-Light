@@ -10,7 +10,7 @@ interface RoleGateProps {
 const RoleGate: React.FC<RoleGateProps> = ({ children, allowedRoles }) => {
   const { user, isLoaded } = useUser();
 
-  if (!isLoaded) return <div>Loading access credentials...</div>;
+  if (!isLoaded) return <div>Loading credentials...</div>;
 
   const currentRole = (user?.publicMetadata?.role as 'user' | 'mod' | 'admin') || 'user';
 

@@ -1,5 +1,7 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import type { ReactNode } from 'react';
+const environment = import.meta.env.VITE_ENVIRONMENT;
+
 
 interface AuthContextProps {
   isAuthenticated: boolean;
@@ -26,7 +28,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   useEffect(() => {
     const checkAuthStatus = async () => {
       try {
-        const response = await fetch( 'https://ratemywarrioroflight-api.onrender.com/api/auth/check'/*'http://localhost:5001/api/auth/check' */, {
+        const response = await fetch( `${environment}/api/auth/check`, {
           method: 'GET',
           credentials: 'include',
         });
@@ -54,7 +56,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const login = () => setIsAuthenticated(true);
   const logout = async () => {
       try {
-        await fetch(/*"http://localhost:5001/api/auth/logout"*/ "https://ratemywarrioroflight-api.onrender.com/api/auth/logout", {
+        await fetch(`${environment}/api/auth/logout`, {
           method: "POST",
           credentials: "include"
         });

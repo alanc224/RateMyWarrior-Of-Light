@@ -13,10 +13,10 @@ const Header = () => {
   const [isMobileSearchActive, setIsMobileSearchActive] = useState(false);
   const isSearchDisabled = !searchName.trim() || !searchWorld;
 
-  const handleSearch = () => {
+  const handleSearch = () => { // Get the inputted name and world and construct the url
     if (searchName) {
       navigate(`/results/player/${searchWorld}/${searchName}`);
-      setIsMobileSearchActive(false);
+      setIsMobileSearchActive(false); // Check if user is on mobile or not.
     }
   };
 

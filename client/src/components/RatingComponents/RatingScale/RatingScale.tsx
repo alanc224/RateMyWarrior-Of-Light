@@ -4,7 +4,7 @@ interface RatingScaleProps {
   value: number;
   onChange?: (newValue: number | null) => void;
 }
-const RatingScale = ({/*value,*/ onChange}: RatingScaleProps) => { // What is value used for?
+const RatingScale = ({/*value,*/ onChange}: RatingScaleProps) => { // What is "value" used for?
     const [hovered, setHovered] = useState<number | null>(null);
     const [selected, setSelected] = useState<number | null>(null); 
     const [isHovering, setIsHovering] = useState<boolean>(false);

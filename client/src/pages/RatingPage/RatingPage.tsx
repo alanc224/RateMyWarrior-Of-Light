@@ -5,6 +5,7 @@ import { useNavigate, useLocation, useParams } from 'react-router-dom';
 import Header from "../../components/Header/Header"; 
 import "./RatingPage.css";
 import { useAuth, useClerk } from '@clerk/clerk-react';
+const environment = import.meta.env.VITE_ENVIRONMENT;
 
 interface CharacterDetails {
     id: string;
@@ -62,7 +63,7 @@ const RatingPage = () => {
             }
             try {
                 setPageLoading(true);
-                const response = await fetch(`https://ratemywarrioroflight-api.onrender.com/api/players/${id}`);
+                const response = await fetch(`${environment}api/players/${id}`);
                 
                 if (!response.ok) {
                     throw new Error("Could not look up character data for this URL.");
@@ -129,8 +130,8 @@ const RatingPage = () => {
             const token = await getToken({ template: 'api-template' });
 
             const targetUrl = isEditing 
-                ? `https://ratemywarrioroflight-api.onrender.com/api/reviews/${editReviewData.id}`
-                : 'https://ratemywarrioroflight-api.onrender.com/api/reviews';
+                ? `${environment}/api/reviews/${editReviewData.id}`
+                : `${environment}/api/reviews`;
                 
             const targetMethod = isEditing ? 'PUT' : 'POST';
 

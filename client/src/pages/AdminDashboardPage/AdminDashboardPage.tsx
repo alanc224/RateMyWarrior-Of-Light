@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useUser, useAuth } from '@clerk/clerk-react';
+const environment = import.meta.env.VITE_ENVIRONMENT;
 
 interface AdminStats {
   totalUsers: number;
@@ -14,7 +15,7 @@ interface AdminStats {
 export default function AdminDashboardPage() {
   const { user: currentUser } = useUser();
   const { getToken } = useAuth();
-  const BASE_URL = 'https://ratemywarrioroflight-api.onrender.com';
+  // const BASE_URL = 'https://ratemywarrioroflight-api.onrender.com';
   
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [loading, setLoading] = useState(true);
@@ -27,7 +28,7 @@ export default function AdminDashboardPage() {
 
       try {
         const token = await getToken({ template: 'api-template' });
-        const response = await fetch(`${BASE_URL}/api/admin/stats`, {
+        const response = await fetch(`${environment}/api/admin/stats`, {
           headers: { Authorization: `Bearer ${token}` }
         });
 

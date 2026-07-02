@@ -9,6 +9,7 @@ import iconImg from '../../assets/icon.webp';
 import lodestone from '../../assets/lodestone.png';
 import { allWorlds } from '../../data/worlds'; 
 import { useAuth } from '@clerk/clerk-react';
+const environment = import.meta.env.VITE_ENVIRONMENT;
 
 interface ReviewItem {
     id: string;
@@ -32,8 +33,6 @@ const DetailedPage = () => {
     const { isSignedIn, getToken, isLoaded } = useAuth();
     const [character, setCharacter] = useState(location.state || null);
     const [loading, setLoading] = useState(!location.state);
-    // const [ratings, setRatings] = useState([0, 0, 0, 0, 0]);
-    // const [average, setAverage] = useState(0);
     const [reviews, setReviews] = useState<ReviewItem[]>([]);
     const [visibleCount, setVisibleCount] = useState(3);
     const [reviewToDelete, setReviewToDelete] = useState<string | null>(null);
@@ -50,7 +49,7 @@ const DetailedPage = () => {
             if (!id) return;
             setLoading(true);
             try {
-                const response = await fetch(`https://ratemywarrioroflight-api.onrender.com/api/players/${id}`);
+                const response = await fetch(`${environment}/api/players/${id}`);
                 if (!response.ok) throw new Error("Character not found");
                 const data = await response.json();
                 setCharacter(data);
@@ -82,7 +81,7 @@ const DetailedPage = () => {
                 }
             }
 
-            const response = await fetch(`https://ratemywarrioroflight-api.onrender.com/api/reviews/${id}/reviews`, {
+            const response = await fetch(`${environment}/api/reviews/${id}/reviews`, {
                 method: 'GET',
                 headers: headers
             });
@@ -111,20 +110,6 @@ const DetailedPage = () => {
                         userVote: r.userVote || null,
                     }))
                 );
-                /*
-                const counts = [0, 0, 0, 0, 0];
-                let total = 0;
-                let count = 0;
-                data.reviews.forEach((r: any) => {
-                    if (r.rating >= 1 && r.rating <= 5) {
-                        counts[5 - r.rating]++;
-                        total += r.rating;
-                        count++;
-                    }
-                });
-                setRatings(counts);
-                setAverage(count > 0 ? total / count : 0);
-                */
             }
         } catch (error) {
             console.error("Error fetching reviews:", error);
@@ -184,7 +169,7 @@ const DetailedPage = () => {
         const characterName = character.name || character.characterName || character.character_name || "";
         
         if (!characterName) {
-            console.error("TombstoneURL Error: Character name is missing entirely from state/API data.");
+            console.error("TombstoneURL Error: Character name is missing entirely from state.");
             return;
         }
 
@@ -235,7 +220,7 @@ const DetailedPage = () => {
         if (!reviewId) return;
         try {
             const token = await getToken({ template: 'api-template' });
-            const response = await fetch(`https://ratemywarrioroflight-api.onrender.com/api/reviews/${reviewId}`, {
+            const response = await fetch(`${environment}/api/reviews/${reviewId}`, {
                 method: 'DELETE',
                 headers: {
                     'Authorization': `Bearer ${token}`
@@ -245,7 +230,6 @@ const DetailedPage = () => {
             if (!response.ok) {
                 throw new Error("Failed to delete the review.");
             }
-            // window.location.reload();
             setReviews(prevReviews => prevReviews.filter(r => (r._id || r.id) !== reviewId));
             setReviewToDelete(null);
 
@@ -263,7 +247,7 @@ const DetailedPage = () => {
         
         try {
             const token = await getToken({ template: 'api-template' });
-            const res = await fetch(`https://ratemywarrioroflight-api.onrender.com/api/reports`, {
+            const res = await fetch(`${environment}/api/reports`, {
                 method: 'POST',
                 headers: { 
                     'Content-Type': 'application/json',
