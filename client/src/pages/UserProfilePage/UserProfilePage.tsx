@@ -1,113 +1,105 @@
 import { useState, useEffect } from 'react';
-import { useUser, useAuth, useClerk } from '@clerk/clerk-react';
-const environment = import.meta.env.VITE_ENVIRONMENT;
-
-interface Review {
-  _id: string;
-  character_name: string;
-  server: string;
-  recommend: boolean;  
-  rating: number; 
-  comment: string;
-  date: string; 
-}
+import { Link } from 'react-router-dom';
+import { useUser, useClerk } from '@clerk/clerk-react';
+import { fetchUserReviews } from '../../services/api';
+import type { ApiReview } from '../../services/api';
+import { isAbortError } from '../../services/http';
+import { useApiToken } from '../../hooks/useApiToken';
+import './UserProfilePage.css';
 
 export default function UserProfilePage() {
   const { user } = useUser();
-  const { getToken } = useAuth(); 
-  const { openUserProfile } = useClerk(); 
-  
-  const [reviews, setReviews] = useState<Review[]>([]);
+  const { getApiToken } = useApiToken();
+  const { openUserProfile } = useClerk();
+
+  const [reviews, setReviews] = useState<ApiReview[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    async function fetchUserReviews() {
-        try {
-        const token = await getToken({ template: 'api-template' });
-        const response = await fetch(`${environment}/api/reviews/user`, {
-            headers: { 
-            'Authorization': `Bearer ${token}`,
-            'Content-Type': 'application/json'
-            }
-        });
-        
-        if (response.ok) {
-            const data = await response.json();
-            setReviews(data);
-        } else {
-            console.error('API Error Status:', response.status);
-            setReviews([]);
+    const controller = new AbortController();
+
+    async function loadUserReviews() {
+      try {
+        const token = await getApiToken();
+        if (!token || controller.signal.aborted) return;
+
+        const data = await fetchUserReviews(token, controller.signal);
+        if (!controller.signal.aborted) {
+          setReviews(data);
         }
-        } catch (error) {
-        console.error('Error fetching user reviews:', error);
-        } finally {
-        setLoading(false);
+      } catch (error) {
+        if (!isAbortError(error) && !controller.signal.aborted) {
+          console.error('Error fetching user reviews:', error);
+          setReviews([]);
         }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      }
     }
 
-    fetchUserReviews();
-    }, [getToken]);
+    loadUserReviews();
+    return () => {
+      controller.abort();
+    };
+  }, [getApiToken]);
 
   return (
     <div className="page-content">
       <h2>My Profile</h2>
-      
-      <div className="profile-details-block" style={{ marginBottom: '2.5rem' }}>
-        <h3 style={{ margin: '0 0 0.25rem 0', fontSize: '1.4rem', color: '#fff' }}>
-          {user?.username || 'Warrior of Light'}
-        </h3>
-        <p className="muted-text" style={{ margin: '0 0 1.25rem 0' }}>
-          {user?.primaryEmailAddress?.emailAddress}
-        </p>
-        
-        <button 
-            className="btn-mod" 
-            onClick={() => openUserProfile()} 
-            style={{ 
-                backgroundColor: '#1c2436', 
-                color: '#fff', 
-                border: '1px solid #1f293d',
-                display: 'flex',
-                alignItems: 'center', 
-                gap: '0.5rem',
-                padding: '0.6rem 1.2rem',
-                borderRadius: '8px',
-                cursor: 'pointer'
-            }}
-            >
-          <span>⚙️</span> Manage Account
+
+      <div className="profile-details-block">
+        <h3 className="profile-username">{user?.username || 'Warrior of Light'}</h3>
+        <p className="muted-text profile-email">{user?.primaryEmailAddress?.emailAddress}</p>
+
+        <button
+          type="button"
+          className="btn-mod profile-manage-btn"
+          onClick={() => openUserProfile()}
+        >
+          <span aria-hidden="true">⚙️</span> Manage Account
         </button>
       </div>
 
-      <div className="activity-section">
-        <h4 style={{ margin: '0 0 1.25rem 0', fontSize: '1.2rem', color: '#fff', borderBottom: '1px solid #1f293d', paddingBottom: '0.5rem' }}>
-          My Posted Reviews ({reviews.length})
-        </h4>
+      <div>
+        <h4 className="activity-heading">My Posted Reviews ({reviews.length})</h4>
 
         {loading ? (
           <p className="muted-text">Loading Reviews...</p>
         ) : reviews.length === 0 ? (
-          <div className="empty-state">
-            <p className="muted-text" style={{ margin: 0 }}>
-              You haven't left a review.
-            </p>
-          </div>
+          <p className="muted-text empty-state-text">You haven't left a review.</p>
         ) : (
           <div className="user-reviews-grid">
             {reviews.map((review) => (
-              <div key={review._id} className="user-review-card">
+              <div key={review.id} className="user-review-card">
                 <div className="review-card-header">
                   <div>
-                    <h5>{review.character_name}</h5>
+                    <h5>
+                      {review.character_id ? (
+                        <Link
+                          to={`/detailpage/${encodeURIComponent(review.character_id)}`}
+                          className="review-character-link"
+                        >
+                          {review.character_name}
+                        </Link>
+                      ) : (
+                        review.character_name
+                      )}
+                    </h5>
                     <span className="review-world-tag">{review.server}</span>
                   </div>
-                  <span className={`rating-indicator-badge ${review.recommend ? 'like' : 'dislike'}`}>
+                  <span
+                    className={`rating-indicator-badge ${review.recommend ? 'like' : 'dislike'}`}
+                  >
                     {review.recommend ? '👍 LIKE' : '👎 DISLIKE'} ({review.rating}/5)
                   </span>
                 </div>
                 <p className="review-card-body">"{review.comment}"</p>
                 <div className="review-card-footer">
-                  <span>Posted on: {new Date(review.date).toLocaleDateString()}</span>
+                  <span>
+                    Posted on: {review.date ? new Date(review.date).toLocaleDateString() : 'N/A'}
+                  </span>
                 </div>
               </div>
             ))}

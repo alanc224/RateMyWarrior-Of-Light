@@ -1,8 +1,8 @@
 .not-found-wrapper {
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
-  background-color: #0f0f1e;
+  min-height: calc(100vh - 80px);
+  background-color: var(--color-bg-dark);
 }
 
 .not-found-content {
@@ -17,20 +17,20 @@
 }
 
 .not-found-title {
-  font-size: 5rem;
-  color: #e94560;
+  font-size: clamp(3rem, 15vw, 5rem);
+  color: var(--color-accent);
   margin: 0;
 }
 
 .not-found-text {
   font-size: 1.25rem;
-  color: #a0c1d1; 
+  color: var(--color-text-muted);
   max-width: 400px;
 }
 
 .not-found-img {
-  max-width: 300px; 
+  max-width: min(300px, 100%);
   height: auto;
-  margin-bottom: 0.5rem; 
+  margin-bottom: 0.5rem;
   border-radius: 8px;
 }

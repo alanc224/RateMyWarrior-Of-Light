@@ -1,0 +1,152 @@
+swagger: "2.0"
+info:
+  description: "Minimal REST scraper proxy for FFXIV Lodestone character search and lookup"
+  version: "0.2"
+  title: "FFXIV API"
+  license:
+    name: "AGPLv3"
+    url: "https://www.gnu.org/licenses/agpl-3.0.html"
+basePath: "/"
+tags:
+- name: "character"
+  description: "Returns FFXIV character data"
+schemes:
+- "https"
+- "http"
+paths:
+  /character/search:
+    get:
+      tags:
+      - "character"
+      summary: "Search for characters by name, optional world, and Lodestone page"
+      operationId: "characterSearch"
+      produces:
+      - "application/json"
+      parameters:
+      - in: "query"
+        name: "name"
+        type: "string"
+        description: "Character name to look for"
+        required: true
+      - in: "query"
+        name: "world"
+        type: "string"
+        description: "World in which to search for character"
+        required: false
+      - in: "query"
+        name: "page"
+        type: "integer"
+        description: "Lodestone results page number (defaults to 1; 50 results per page)"
+        required: false
+      responses:
+        "200":
+          description: "Paginated search results"
+          schema:
+            $ref: "#/definitions/SearchPageResult"
+        "400":
+          description: "Missing name or invalid page parameter"
+  /character/{id}:
+    get:
+      tags:
+      - "character"
+      summary: "Get character data"
+      operationId: "getCharacter"
+      produces:
+      - "application/json"
+      parameters:
+      - in: "path"
+        name: "id"
+        type: "integer"
+        description: "Numeric Lodestone character ID"
+        required: true
+      responses:
+        "200":
+          description: "Character profile"
+          schema:
+            $ref: "#/definitions/Character"
+        "400":
+          description: "Invalid character ID"
+        "404":
+          description: "Character ID was not found"
+definitions:
+  SearchPageResult:
+    type: "object"
+    properties:
+      results:
+        type: "array"
+        items:
+          $ref: "#/definitions/CharacterSearchResult"
+      page:
+        type: "integer"
+      totalPages:
+        type: "integer"
+  CharacterSearchResult:
+    type: "object"
+    properties:
+      ID:
+        type: "integer"
+        format: "int64"
+      Level:
+        type: "integer"
+        format: "int64"
+      Avatar:
+        type: "string"
+        format: "url"
+      Lang:
+        type: "string"
+      Name:
+        type: "string"
+      World:
+        type: "string"
+  Character:
+    type: "object"
+    properties:
+      ParsedAt:
+        type: "string"
+        format: "date-time"
+      World:
+        type: "string"
+      ID:
+        type: "integer"
+        format: "int64"
+      Avatar:
+        type: "string"
+        format: "url"
+      Portrait:
+        type: "string"
+        format: "url"
+      Name:
+        type: "string"
+      Nameday:
+        type: "string"
+      City:
+        type: "string"
+      GC:
+        $ref: "#/definitions/GC"
+      FC:
+        $ref: "#/definitions/FC"
+      ClassJobs:
+        type: "array"
+        items:
+          $ref: "#/definitions/ClassJob"
+  GC:
+    type: "object"
+    properties:
+      Name:
+        type: "string"
+      Rank:
+        type: "string"
+  FC:
+    type: "object"
+    properties:
+      ID:
+        type: "string"
+      Name:
+        type: "string"
+  ClassJob:
+    type: "object"
+    properties:
+      Name:
+        type: "string"
+      Level:
+        type: "integer"

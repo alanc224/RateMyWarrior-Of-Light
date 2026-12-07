@@ -1,72 +1,63 @@
 import { useState, useEffect } from 'react';
-import { useUser, useAuth } from '@clerk/clerk-react';
-const environment = import.meta.env.VITE_ENVIRONMENT;
-
-interface AdminStats {
-  totalUsers: number;
-  characterLookups: number;
-  totalReviews: number;
-  apiGateStatus: 'ONLINE' | 'DEGRADED' | 'OFFLINE';
-  externalApiRemaining: number;
-  cacheHitRate: number;
-  openReports: number;
-}
+import { fetchAdminStats } from '../../services/api';
+import type { AdminStats } from '../../services/api';
+import { isAbortError } from '../../services/http';
+import { useApiToken } from '../../hooks/useApiToken';
+import './AdminDashboardPage.css';
 
 export default function AdminDashboardPage() {
-  const { user: currentUser } = useUser();
-  const { getToken } = useAuth();
-  // const BASE_URL = 'https://ratemywarrioroflight-api.onrender.com';
-  
+  const { getApiToken } = useApiToken();
+
   const [stats, setStats] = useState<AdminStats | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const currentRole = (currentUser?.publicMetadata?.role as 'user' | 'mod' | 'admin') || 'user';
-
   useEffect(() => {
-    async function fetchAdminStats() {
-      if (currentRole !== 'admin') return;
+    const controller = new AbortController();
 
+    async function loadStats() {
+      setError(null);
       try {
-        const token = await getToken({ template: 'api-template' });
-        const response = await fetch(`${environment}/api/admin/stats`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
+        const token = await getApiToken();
+        if (!token || controller.signal.aborted) return;
 
-        if (response.ok) {
-          const data = await response.json();
+        const data = await fetchAdminStats(token, controller.signal);
+        if (!controller.signal.aborted) {
           setStats(data);
-        } else {
-          setStats({
-            totalUsers: 0,
-            characterLookups: 0,
-            totalReviews: 0,
-            apiGateStatus: 'OFFLINE',
-            externalApiRemaining: 0,
-            cacheHitRate: 0.0,
-            openReports: 0
-          });
         }
-      } catch (error) {
-        console.error('System diagnostics extraction failed:', error);
+      } catch (err) {
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          console.error('Failed to load admin statistics:', err);
+          setError(err instanceof Error ? err.message : 'Failed to load statistics.');
+        }
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     }
 
-    fetchAdminStats();
-  }, [getToken, currentRole]);
+    loadStats();
+    return () => {
+      controller.abort();
+    };
+  }, [getApiToken]);
 
-  if (currentRole !== 'admin') {
+  if (loading) {
     return (
-      <div className="page-content text-center" style={{ padding: '4rem 2rem' }}>
-        <h2>🛑 System Access Denied</h2>
-        <p className="muted-text">Root administrative clearance required to view telemetry channels.</p>
+      <div className="page-content">
+        <p className="muted-text">Loading...</p>
       </div>
     );
   }
 
-  if (loading || !stats) {
-    return <div className="page-content"><p className="muted-text">Loading...</p></div>;
+  if (error || !stats) {
+    return (
+      <div className="page-content">
+        <h2>System Administration</h2>
+        <p className="muted-text">Could not load statistics: {error || 'No data returned.'}</p>
+      </div>
+    );
   }
 
   return (
@@ -74,27 +65,29 @@ export default function AdminDashboardPage() {
       <h2>System Administration</h2>
       <p className="muted-text">Global application controls and structural statistics.</p>
 
-      <h3 style={{ fontSize: '1.1rem', color: '#fff', margin: '2rem 0 1rem 0' }}>Core Aggregates</h3>
+      <h3 className="section-subheading">Core Aggregates</h3>
       <div className="stats-grid">
         <div className="stat-card">
           <span>Total Users</span>
-          <h3>{stats?.totalUsers?.toLocaleString() || '0'}</h3>
+          <h3>{stats.totalUsers?.toLocaleString() || '0'}</h3>
         </div>
         <div className="stat-card">
           <span>Character Lookups</span>
-          <h3>{stats?.characterLookups?.toLocaleString() || '0'}</h3>
+          <h3>{stats.characterLookups?.toLocaleString() || '0'}</h3>
         </div>
         <div className="stat-card">
-            <span>Total Reviews Written</span>
-            <h3>{stats?.totalReviews?.toLocaleString() || '0'}</h3>
-            </div>
+          <span>Total Reviews Written</span>
+          <h3>{stats.totalReviews?.toLocaleString() || '0'}</h3>
+        </div>
       </div>
 
-      <h3 style={{ fontSize: '1.1rem', color: '#fff', margin: '2rem 0 1rem 0' }}>System Health & Routing</h3>
+      <h3 className="section-subheading">System Health &amp; Routing</h3>
       <div className="stats-grid">
         <div className="stat-card">
           <span>API Gate Status</span>
-          <h3 className={`status-${stats.apiGateStatus.toLowerCase()}`}>{stats.apiGateStatus}</h3>
+          <h3 className={`status-${stats.apiGateStatus.toLowerCase().replace('_', '-')}`}>
+            {stats.apiGateStatus === 'RATE_LIMITED' ? 'RATE LIMITED' : stats.apiGateStatus}
+          </h3>
         </div>
         <div className="stat-card">
           <span>Lookup Cache Hit Rate</span>
@@ -103,9 +96,10 @@ export default function AdminDashboardPage() {
       </div>
 
       {stats.openReports > 0 && (
-        <div className="admin-alert-banner" style={{ marginTop: '2rem', padding: '1rem', backgroundColor: '#2d1a22', border: '1px solid #e94560', borderRadius: '6px' }}>
-          <p style={{ margin: 0, color: '#fff' }}>
-            ⚠️ <strong>Attention:</strong> There are currently <strong>{stats.openReports}</strong> unresolved content tickets waiting in the moderation workspace.
+        <div className="admin-alert-banner" role="status">
+          <p className="admin-alert-text">
+            ⚠️ <strong>Attention:</strong> There are currently <strong>{stats.openReports}</strong>{' '}
+            unresolved content tickets waiting in the moderation workspace.
           </p>
         </div>
       )}

@@ -1,108 +1,126 @@
 import { useNavigate, Link } from 'react-router-dom';
 import { useState } from 'react';
-import { SignedIn, SignedOut, useClerk } from '@clerk/clerk-react';
-import Logo from "../../assets/homepage/logo.png";
+import Logo from '../../assets/homepage/logo-nav.webp';
 import './Header.css';
 import WorldSelector from '../WorldSelector/WorldSelector';
+import CharacterSearchInput from '../CharacterSearchInput/CharacterSearchInput';
+import AccountButtons from '../AccountButtons/AccountButtons';
+import type { CharacterSuggestion } from '../../services/api';
+import { buildSearchPath } from '../../utils/searchPath';
 
 const Header = () => {
   const navigate = useNavigate();
   const [searchName, setSearchName] = useState('');
-  const { openSignUp, openSignIn, signOut } = useClerk();
   const [searchWorld, setSearchWorld] = useState('');
   const [isMobileSearchActive, setIsMobileSearchActive] = useState(false);
-  const isSearchDisabled = !searchName.trim() || !searchWorld;
 
-  const handleSearch = () => { // Get the inputted name and world and construct the url
-    if (searchName) {
-      navigate(`/results/player/${searchWorld}/${searchName}`);
-      setIsMobileSearchActive(false); // Check if user is on mobile or not.
+  // The world is optional; searching without one covers every world
+  const isSearchDisabled = !searchName.trim();
+
+  const handleSearch = () => {
+    if (!isSearchDisabled) {
+      navigate(buildSearchPath(searchName, searchWorld));
+      setIsMobileSearchActive(false);
     }
   };
 
+  const handleSelectSuggestion = (suggestion: CharacterSuggestion) => {
+    setSearchName('');
+    setIsMobileSearchActive(false);
+    navigate(`/detailpage/${encodeURIComponent(suggestion.id)}`);
+  };
+
+  const searchInput = (autoFocus = false) => (
+    <CharacterSearchInput
+      value={searchName}
+      onChange={setSearchName}
+      world={searchWorld}
+      onSubmit={handleSearch}
+      onSelectSuggestion={handleSelectSuggestion}
+      placeholder="Character name..."
+      ariaLabel="Character name"
+      wrapperClassName="header-search-field"
+      inputClassName="header-input"
+      autoFocus={autoFocus}
+    />
+  );
+
+  const worldPicker = (
+    <WorldSelector
+      ariaLabel="Select world (optional)"
+      value={searchWorld}
+      onChange={setSearchWorld}
+      placeholder="Any world (optional)"
+    />
+  );
+
+  const searchButton = (
+    <button
+      type="button"
+      className="header-search-btn"
+      onClick={handleSearch}
+      disabled={isSearchDisabled}
+    >
+      Search
+    </button>
+  );
+
   return (
-    <div className={`header ${isMobileSearchActive ? 'mobile-search-mode' : ''}`}>
-      
-      <img className="header-img" src={Logo} onClick={() => navigate('/')} alt="Logo" style={{ cursor: 'pointer' }} />
+    <header className={`header ${isMobileSearchActive ? 'mobile-search-mode' : ''}`}>
+      <Link to="/" className="header-logo-link" aria-label="Rate My Warrior of Light Home">
+        <img
+          className="header-img"
+          src={Logo}
+          alt="Rate My Warrior of Light"
+          width={240}
+          height={118}
+        />
+      </Link>
 
       {!isMobileSearchActive ? (
         <>
-          <div className="header-search-container desktop-only">
-            <input 
-              className="header-input" 
-              placeholder="Character name..." 
-              value={searchName} 
-              onChange={(e) => setSearchName(e.target.value)}
-            />
-            <WorldSelector 
-              value={searchWorld} 
-              onChange={(world) => setSearchWorld(world)} 
-            />
-            <button className="header-search-btn" onClick={handleSearch} disabled={isSearchDisabled}>Search</button>
+          <div className="header-search-container desktop-only" role="search">
+            {searchInput()}
+            {worldPicker}
+            {searchButton}
           </div>
 
-          <button className="header-mobile-trigger-btn" onClick={() => setIsMobileSearchActive(true)}>
+          <button
+            type="button"
+            aria-label="Open search"
+            className="header-mobile-trigger-btn"
+            onClick={() => setIsMobileSearchActive(true)}
+          >
             🔍
           </button>
         </>
       ) : (
-        <div className="mobile-search-wrapper">
+        <div className="mobile-search-wrapper" role="search">
           <div className="mobile-search-top-row">
-            <WorldSelector 
-              value={searchWorld} 
-              onChange={(world) => setSearchWorld(world)} 
-            />
-            <button className="header-close-search-btn" onClick={() => setIsMobileSearchActive(false)}>
+            {worldPicker}
+            <button
+              type="button"
+              aria-label="Close search"
+              className="header-close-search-btn"
+              onClick={() => setIsMobileSearchActive(false)}
+            >
               ✕
             </button>
           </div>
-          
+
           <div className="mobile-search-bottom-row">
-            <input 
-              className="header-input" 
-              placeholder="Character name..." 
-              value={searchName} 
-              onChange={(e) => setSearchName(e.target.value)}
-              autoFocus
-            />
-            <button className="header-search-btn" onClick={handleSearch} disabled={isSearchDisabled}>
-              Search
-            </button>
+            {searchInput(true)}
+            {searchButton}
           </div>
         </div>
       )}
-    
-      <div className="header-buttons-wrapper">
-        <SignedOut>
-          <div className="header-buttons-container">
-            <button 
-              className="header-account-btns header-account-outline" 
-              onClick={() => openSignUp()}
-            >
-              Sign Up
-            </button>
-            <button 
-              className="header-account-btns" 
-              onClick={() => openSignIn()}
-            >
-              Log In
-            </button>
-          </div>
-        </SignedOut>
-        
-        <SignedIn>
-          <div className="header-buttons-container">
-              <Link to="/profile" className="header-account-btns header-account-outline">
-                My Profile
-              </Link>
-              <button className="header-account-btns" onClick={() => signOut().then(() => navigate('/'))}>
-                Log Out
-              </button>
-          </div>
-        </SignedIn>
-      </div>
 
-    </div>
+      <div className="header-buttons-wrapper">
+        <div className="header-buttons-container">
+          <AccountButtons variant="header" />
+        </div>
+      </div>
+    </header>
   );
 };
 

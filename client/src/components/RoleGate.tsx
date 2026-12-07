@@ -1,20 +1,23 @@
 import React from 'react';
-import { useUser } from '@clerk/clerk-react';
 import { Navigate } from 'react-router-dom';
+import { useUserRole } from '../hooks/useUserRole';
+import type { UserRole } from '../hooks/useUserRole';
 
 interface RoleGateProps {
   children: React.ReactNode;
-  allowedRoles: ('user' | 'mod' | 'admin')[];
+  allowedRoles: UserRole[];
 }
 
 const RoleGate: React.FC<RoleGateProps> = ({ children, allowedRoles }) => {
-  const { user, isLoaded } = useUser();
+  const { user, isLoaded, role } = useUserRole();
 
-  if (!isLoaded) return <div>Loading credentials...</div>;
+  if (!isLoaded) return <div className="route-loading">Loading credentials...</div>;
 
-  const currentRole = (user?.publicMetadata?.role as 'user' | 'mod' | 'admin') || 'user';
+  if (!user) {
+    return <Navigate to="/" state={{ showLogin: true }} replace />;
+  }
 
-  if (!user || !allowedRoles.includes(currentRole)) {
+  if (!allowedRoles.includes(role)) {
     return <Navigate to="/" replace />;
   }
 

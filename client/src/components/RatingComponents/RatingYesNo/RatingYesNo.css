@@ -6,43 +6,54 @@
 }
 
 .image-radio {
-  margin: .5rem 0;
-  width: 4rem;        
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0.5rem 0;
+  padding: 0;
+  width: 4rem;
   height: 4rem;
-  border-radius: 50%;      
-  border: 3px solid #0f3460;
-  background-color: #1a1a2e;
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: 50%;
+  border: 3px solid var(--color-border);
+  background-color: var(--color-bg-mid);
   cursor: pointer;
-  outline: none;
-  display: inline-block;
-  background-size: 0%;
-  background-position: center;
-  background-repeat: no-repeat;
-  transition: all 0.3s ease;
+  transition:
+    transform 0.3s ease,
+    border-color 0.3s ease,
+    box-shadow 0.3s ease;
+}
+
+.image-radio__icon {
+  width: 60%;
+  height: 60%;
+  transform: scale(0);
+  opacity: 0;
+  transition:
+    transform 0.2s ease,
+    opacity 0.2s ease;
 }
 
 .image-radio:hover {
-  background-size: 60%;
-  border-color: #e94560;
+  border-color: var(--color-accent);
   transform: scale(1.1);
   box-shadow: 0 4px 12px rgba(233, 69, 96, 0.3);
 }
 
+.image-radio:hover .image-radio__icon,
+.image-radio.selected .image-radio__icon {
+  transform: scale(1);
+  opacity: 1;
+}
+
 .image-radio.selected {
-  background-size: 60%;
-  border-color: #e94560;
+  border-color: var(--color-accent);
   box-shadow: 0 0 20px rgba(233, 69, 96, 0.6);
   transform: scale(1.05);
 }
 
-.image-radio:focus {
-  outline: 2px solid #e94560;
+.image-radio:focus-visible {
+  outline: 2px solid var(--color-accent-light);
   outline-offset: 3px;
-}
-
-.rating-subtitle {
-  color: #ffffff;
-  font-weight: 600;
-  font-size: 1rem;
-  margin-bottom: 1rem;
 }

@@ -1,143 +1,161 @@
-import { useState, useEffect } from "react";
-import { useNavigate, useLocation, Link } from "react-router-dom";
-import { SignedIn, SignedOut, useClerk } from "@clerk/clerk-react"; 
-import WorldSelector from "../../components/WorldSelector/WorldSelector";
-import Logo from "../../assets/homepage/logo.png";
-import Icon1 from "../../assets/homepage/ctp-icon1.png";
-import Icon2 from "../../assets/homepage/ctp-icon2.png";
-import Icon3 from "../../assets/homepage/ctp-icon3.png";
-import "./Home.css";
+import { useState, useEffect } from 'react';
+import { useNavigate, useLocation } from 'react-router-dom';
+import { SignedOut, useClerk } from '@clerk/clerk-react';
+import WorldSelector from '../../components/WorldSelector/WorldSelector';
+import CharacterSearchInput from '../../components/CharacterSearchInput/CharacterSearchInput';
+import AccountButtons from '../../components/AccountButtons/AccountButtons';
+import type { CharacterSuggestion } from '../../services/api';
+import Logo from '../../assets/homepage/logo.webp';
+import Icon1 from '../../assets/homepage/ctp-icon1.webp';
+import Icon2 from '../../assets/homepage/ctp-icon2.webp';
+import Icon3 from '../../assets/homepage/ctp-icon3.webp';
+import './Home.css';
+import { buildSearchPath } from '../../utils/searchPath';
 
 function Home() {
   const navigate = useNavigate();
   const location = useLocation();
-  const [selectedWorld, setSelectedWorld] = useState("");
-  const [characterName, setCharacterName] = useState("");
+  const [selectedWorld, setSelectedWorld] = useState('');
+  const [characterName, setCharacterName] = useState('');
 
-  const { openSignUp, openSignIn, signOut} = useClerk();
+  const { openSignUp, openSignIn } = useClerk();
 
   useEffect(() => {
     if (location.state?.showLogin) {
       openSignIn();
-      navigate("/", { replace: true, state: {} });
+      navigate('/', { replace: true, state: {} });
     }
   }, [location.state, openSignIn, navigate]);
 
   const handleSearch = () => {
-    if (!selectedWorld) {
-      alert("Please select a world first");
-      return;
-    }
     if (!characterName.trim()) {
-      alert("Please enter a character name");
       return;
     }
-    navigate(`/results/player/${selectedWorld}/${characterName}`);
+    navigate(buildSearchPath(characterName, selectedWorld));
   };
 
-  const handleKeyPress = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter") {
-      handleSearch();
-    }
+  const handleSelectSuggestion = (suggestion: CharacterSuggestion) => {
+    navigate(`/detailpage/${encodeURIComponent(suggestion.id)}`);
   };
 
   return (
     <>
-      <section className="home-header">
-        <div className="account-buttons" style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
+      <header className="home-header">
+        <div className="account-buttons">
+          <AccountButtons variant="home" />
+        </div>
+      </header>
+
+      <main>
+        <section className="home-body">
+          <img
+            className="logo"
+            src={Logo}
+            alt="Rate My Warrior of Light"
+            width={1000}
+            height={493}
+            fetchPriority="high"
+          />
+
+          <h1>Search for a Player</h1>
+
+          <div className="search-step">
+            <label id="home-world-label" className="search-label" htmlFor="home-world-trigger">
+              Select World (optional)
+            </label>
+            <WorldSelector
+              id="home-world-trigger"
+              ariaLabelledBy="home-world-label"
+              value={selectedWorld}
+              onChange={setSelectedWorld}
+              placeholder="Any world (optional)"
+            />
+          </div>
+
+          <div className="search-step">
+            <label className="search-label" htmlFor="home-character-input">
+              Enter Character Name
+            </label>
+            <CharacterSearchInput
+              id="home-character-input"
+              value={characterName}
+              onChange={setCharacterName}
+              world={selectedWorld}
+              onSubmit={handleSearch}
+              onSelectSuggestion={handleSelectSuggestion}
+              placeholder="Enter character name..."
+              inputClassName="character-input"
+            />
+          </div>
+
+          <button
+            type="button"
+            className="search-button"
+            onClick={handleSearch}
+            disabled={!characterName.trim()}
+          >
+            Search Player
+          </button>
+        </section>
+
+        <section className="home-more-info">
+          <h2>
+            Rate Players.
+            <br />
+            Build Community.
+            <br />
+            Adventure Better.
+          </h2>
+          <p className="home-more-info__lead">
+            Running content in FFXIV is better with great teammates. <br /> Rate your fellow
+            Warriors of Light, find reliable players for your next adventure, and help the community
+            identify exceptional party members. <br />
+            Share your experiences and discover players who'll make your journey through Eorzea
+            unforgettable.
+          </p>
+          <div className="icon-container">
+            <div className="icon">
+              <img
+                src={Icon1}
+                alt="Manage ratings illustration"
+                width={600}
+                height={600}
+                loading="lazy"
+                decoding="async"
+              />
+              <p>Manage and edit your ratings</p>
+            </div>
+            <div className="icon">
+              <img
+                src={Icon2}
+                alt="Anonymous ratings illustration"
+                width={600}
+                height={600}
+                loading="lazy"
+                decoding="async"
+              />
+              <p>Your ratings are always anonymous</p>
+            </div>
+            <div className="icon">
+              <img
+                src={Icon3}
+                alt="Like or dislike ratings illustration"
+                width={600}
+                height={600}
+                loading="lazy"
+                decoding="async"
+              />
+              <p>Like or dislike ratings</p>
+            </div>
+          </div>
 
           <SignedOut>
-            <button className="sign-up" onClick={() => openSignUp()}>
-              Sign Up
-            </button>
-            <button className="log-in" onClick={() => openSignIn()}>
-              Log In
+            <button type="button" className="black-rounded-btn" onClick={() => openSignUp()}>
+              Sign up now!
             </button>
           </SignedOut>
-
-          <SignedIn>
-            <Link to="/profile" className="sign-up">
-                My Profile
-            </Link>
-            <button className="log-in" onClick={() => signOut().then(() => navigate('/'))}>
-                Log Out
-            </button>
-            </SignedIn>
-        </div>
-      </section>
-
-      <section className="home-body">
-        <img className="logo" src={Logo} alt="logo" />
-
-        <h1>Search for a Player</h1>
-
-        <div className="search-step">
-          <label className="search-label">Select World</label>
-          <WorldSelector
-            value={selectedWorld}
-            onChange={setSelectedWorld}
-            placeholder="Select realm and world..."
-          />
-        </div>
-
-        <div className="search-step">
-          <label className="search-label">Enter Character Name</label>
-          <input
-            type="text"
-            value={characterName}
-            onChange={(e) => setCharacterName(e.target.value)}
-            onKeyDown={handleKeyPress}
-            placeholder={
-              selectedWorld ? "Enter character name..." : "Select a world first"
-            }
-            className="character-input"
-            disabled={!selectedWorld}
-          />
-        </div>
-
-        <button
-          className="search-button"
-          onClick={handleSearch}
-          disabled={!selectedWorld || !characterName.trim()}
-        >
-          Search Player
-        </button>
-
-      </section>
-
-      <section className="home-more-info">
-        <h1>
-          Rate Players.<br />
-          Build Community.<br />
-          Adventure Better.
-        </h1>
-        <h3>Running content in FFXIV is better with great teammates. <br /> Rate your fellow Warriors of Light, find reliable players for your next adventure, and help the community identify exceptional party members. <br />Share your experiences and discover players who'll make your journey through Eorzea unforgettable.</h3>
-        <div className="icon-container">
-          <div className="icon">
-            <img src={Icon1} alt="icon 1" />
-            <p>Manage and edit your ratings</p>
-          </div>
-          <div className="icon">
-            <img src={Icon2} alt="icon 2" />
-            <p>Your ratings are always anonymous</p>
-          </div>
-          <div className="icon">
-            <img src={Icon3} alt="icon 3" />
-            <p>Like or dislike ratings</p>
-          </div>
-        </div>
-
-        <SignedOut>
-          <button
-            className="black-rounded-btn"
-            onClick={() => openSignUp()}
-          >
-            Sign up now!
-          </button>
-        </SignedOut>
-      </section>
-
-      <section className="footer"></section>
+        </section>
+      </main>
     </>
   );
 }

@@ -1,313 +1,305 @@
-import { useState, useEffect } from 'react';
-import { useUser, useAuth } from '@clerk/clerk-react';
-const environment = import.meta.env.VITE_ENVIRONMENT;
+import { useState, useEffect, useCallback } from 'react';
+import Modal from '../../components/Modal/Modal';
+import FeedbackBanner from '../../components/FeedbackBanner/FeedbackBanner';
+import ReportsTable from './ReportsTable';
+import UsersTable from './UsersTable';
+import {
+  fetchModReports,
+  processModReport,
+  fetchModUsers,
+  toggleUserBan,
+  changeUserRole,
+  deleteModUser,
+} from '../../services/api';
+import type { ModReport, ModUserAccount } from '../../services/api';
+import { isAbortError } from '../../services/http';
+import { useUserRole } from '../../hooks/useUserRole';
+import type { UserRole } from '../../hooks/useUserRole';
+import { useApiToken } from '../../hooks/useApiToken';
+import './ModToolsPage.css';
 
-
-interface Report {
-  _id: string;
-  characterName: string;
-  server: string;
-  reason: string;
-  reviewId: string;
-  reviewContent: string;
-  reporterUsername: string;
-  reviewOwnerUsername: string;
-}
-
-interface UserAccount {
-  id: string; 
-  username: string;
-  email: string;
-  role: 'user' | 'mod' | 'admin';
-  status: 'active' | 'banned';
-}
+const USERS_PAGE_SIZE = 50;
 
 export default function ModToolsPage() {
-  const { user: currentUser } = useUser();
-  const { getToken } = useAuth();
-  
+  const { user: currentUser, role: currentRole } = useUserRole();
+  const { getApiToken, requireApiToken } = useApiToken();
+
   const [activeTab, setActiveTab] = useState<'reports' | 'users'>('reports');
-  const [users, setUsers] = useState<UserAccount[]>([]);
-  const [reports, setReports] = useState<Report[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [reports, setReports] = useState<ModReport[]>([]);
+  const [reportsLoading, setReportsLoading] = useState(true);
 
-  const currentRole = (currentUser?.publicMetadata?.role as 'user' | 'mod' | 'admin') || 'user';
+  const [users, setUsers] = useState<ModUserAccount[]>([]);
+  const [totalUsers, setTotalUsers] = useState<number | null>(null);
+  const [usersPage, setUsersPage] = useState(1);
+  const [searchInput, setSearchInput] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
+  const [usersLoading, setUsersLoading] = useState(false);
 
-    useEffect(() => {
-        async function loadModerationData() {
-        if (currentRole === 'user') return;
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [userToDelete, setUserToDelete] = useState<ModUserAccount | null>(null);
+  const [isDeletingUser, setIsDeletingUser] = useState(false);
+  const [busyUserIds, setBusyUserIds] = useState<Set<string>>(() => new Set());
+  const [busyReportIds, setBusyReportIds] = useState<Set<string>>(() => new Set());
 
-        try {
-            const token = await getToken({ template: 'api-template' });
-            
-            const [usersRes, reportsRes] = await Promise.all([
-            fetch(`${environment}/api/mod/users`, { 
-                headers: { Authorization: `Bearer ${token}` } 
-            }),
-            fetch(`${environment}/api/mod/reports`, { 
-                headers: { Authorization: `Bearer ${token}` } 
-            })
-            ]);
+  // Load pending reports immediately on mount
+  useEffect(() => {
+    const controller = new AbortController();
 
-            if (usersRes.ok) {
-                const data = await usersRes.json();
-                setUsers(data);
-                
-            } else {
-                console.error("Users API failed with status:", usersRes.status);
-            }
+    async function loadReports() {
+      try {
+        const token = await getApiToken();
+        if (!token || controller.signal.aborted) return;
 
-            if (reportsRes.ok) {
-                setReports(await reportsRes.json());
-            } else {
-                console.error("Reports API failed with status:", reportsRes.status);
-            }
-
-        } catch (err) {
-            console.error('Failed to capture administration feeds:', err);
-        } finally {
-            setLoading(false);
+        const data = await fetchModReports(token, controller.signal);
+        if (!controller.signal.aborted) {
+          setReports(data);
         }
+      } catch (err) {
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          console.error('Failed to load reports:', err);
+          setActionError(err instanceof Error ? err.message : 'Failed to load reports.');
         }
+      } finally {
+        if (!controller.signal.aborted) {
+          setReportsLoading(false);
+        }
+      }
+    }
 
-        loadModerationData();
-    }, [getToken, currentRole]);
+    loadReports();
+    return () => {
+      controller.abort();
+    };
+  }, [getApiToken]);
 
-  if (currentRole === 'user') {
-    return (
-      <div className="page-content text-center" style={{ padding: '4rem 2rem' }}>
-        <h2>🛑 Access Denied</h2>
-        <p className="muted-text">This grid terminal is locked to authorized system staff elements only.</p>
-      </div>
-    );
-  }
+  // Lazy-load paginated users only when the Users tab is active
+  useEffect(() => {
+    if (activeTab !== 'users') return;
 
-  const handleToggleBan = async (userId: string, currentStatus: string) => {
-    const targetStatus = currentStatus === 'active' ? 'banned' : 'active';
+    const controller = new AbortController();
+    async function loadUsers() {
+      setUsersLoading(true);
+      try {
+        const token = await getApiToken();
+        if (!token || controller.signal.aborted) return;
+
+        const data = await fetchModUsers(
+          token,
+          {
+            query: appliedSearch,
+            limit: USERS_PAGE_SIZE,
+            offset: (usersPage - 1) * USERS_PAGE_SIZE,
+          },
+          controller.signal
+        );
+        if (!controller.signal.aborted) {
+          setUsers(data.users);
+          setTotalUsers(data.totalCount);
+        }
+      } catch (err) {
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          console.error('Failed to load users:', err);
+          setActionError(err instanceof Error ? err.message : 'Failed to fetch users.');
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setUsersLoading(false);
+        }
+      }
+    }
+
+    loadUsers();
+    return () => {
+      controller.abort();
+    };
+  }, [activeTab, appliedSearch, usersPage, getApiToken]);
+
+  const setUserBusy = useCallback((userId: string, busy: boolean) => {
+    setBusyUserIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(userId);
+      else next.delete(userId);
+      return next;
+    });
+  }, []);
+
+  const setReportBusy = useCallback((reportId: string, busy: boolean) => {
+    setBusyReportIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(reportId);
+      else next.delete(reportId);
+      return next;
+    });
+  }, []);
+
+  const handleToggleBan = async (userId: string) => {
+    if (busyUserIds.has(userId)) return;
+    setActionError(null);
+    setUserBusy(userId, true);
     try {
-      const token = await getToken({ template: 'api-template' });
-      const res = await fetch(`${environment}/api/mod/users/${userId}/toggle-ban`, {
-        method: 'PATCH',
-        headers: { 
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}` 
-        },
-        body: JSON.stringify({ status: currentStatus })
-      });
-
-      if (res.ok) {
-        setUsers(users.map(u => u.id === userId ? { ...u, status: targetStatus } : u));
+      const token = await requireApiToken();
+      const data = await toggleUserBan(userId, token);
+      if (data?.status) {
+        setUsers((prev) => prev.map((u) => (u.id === userId ? { ...u, status: data.status } : u)));
       }
     } catch (err) {
-      console.error('Ban action transmission failure:', err);
+      console.error('Ban action failed:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to change account status.');
+    } finally {
+      setUserBusy(userId, false);
     }
   };
 
-  const handleChangeRole = async (userId: string, targetCurrentRole: string) => {
-    const newRole = targetCurrentRole === 'mod' ? 'user' : 'mod';
+  const handleChangeRole = async (userId: string, targetCurrentRole: UserRole) => {
+    if (busyUserIds.has(userId)) return;
+    const newRole: 'user' | 'mod' = targetCurrentRole === 'mod' ? 'user' : 'mod';
+    setActionError(null);
+    setUserBusy(userId, true);
     try {
-      const token = await getToken({ template: 'api-template' });
-      const res = await fetch(`${environment}/api/mod/users/${userId}/change-role`, {
-        method: 'PATCH',
-        headers: { 
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}` 
-        },
-        body: JSON.stringify({ role: newRole })
-      });
-
-      if (res.ok) {
-        setUsers(users.map(u => u.id === userId ? { ...u, role: newRole } : u));
-      }
+      const token = await requireApiToken();
+      await changeUserRole(userId, newRole, token);
+      setUsers((prev) => prev.map((u) => (u.id === userId ? { ...u, role: newRole } : u)));
     } catch (err) {
-      console.error('Role alteration transmission failure:', err);
+      console.error('Role change failed:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to change role.');
+    } finally {
+      setUserBusy(userId, false);
     }
   };
 
-  const handleDeleteUser = async (userId: string) => {
-    if (!window.confirm("Permanently erase this account? This cannot be undone.")) return;
+  const confirmDeleteUser = async (userId: string) => {
+    if (isDeletingUser) return;
+    setActionError(null);
+    setIsDeletingUser(true);
     try {
-      const token = await getToken({ template: 'api-template' });
-      const res = await fetch(`${environment}/api/mod/users/${userId}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
-      });
+      const token = await requireApiToken();
+      await deleteModUser(userId, token);
+      setUsers((prev) => prev.filter((u) => u.id !== userId));
+      setTotalUsers((prev) => (prev !== null ? Math.max(0, prev - 1) : prev));
 
-      if (res.ok) {
-        setUsers(users.filter(u => u.id !== userId));
-      }
+      // Refresh reports so any pending reports tied to the deleted user's reviews are removed
+      const freshReports = await fetchModReports(token);
+      setReports(freshReports);
     } catch (err) {
-      console.error('Account erasure failure:', err);
+      console.error('Account deletion failed:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to delete user.');
+    } finally {
+      setIsDeletingUser(false);
+      setUserToDelete(null);
     }
   };
 
-  const handleReportAction = async (reportId: string, action: 'keep' | 'delete', reviewId: string) => {
+  const handleReportAction = async (report: ModReport, action: 'keep' | 'delete') => {
+    if (busyReportIds.has(report._id)) return;
+    setActionError(null);
+    setReportBusy(report._id, true);
     try {
-      const token = await getToken({ template: 'api-template' });
-      const res = await fetch(`${environment}/api/mod/reports/${reportId}`, {
-        method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}` 
-        },
-        body: JSON.stringify({ action, reviewId })
-      });
-
-      if (res.ok) {
-        setReports(reports.filter(r => r._id !== reportId));
-      }
+      const token = await requireApiToken();
+      await processModReport(report._id, action, token);
+      setReports((prev) =>
+        prev.filter((r) =>
+          action === 'delete' ? r.reviewId !== report.reviewId : r._id !== report._id
+        )
+      );
     } catch (err) {
-      console.error('Report execution request dropped:', err);
+      console.error('Report action failed:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to process report.');
+    } finally {
+      setReportBusy(report._id, false);
     }
   };
 
   return (
     <div className="page-content">
       <h2>Moderation Action Center</h2>
-      <p className="muted-text">Logged in as: <strong style={{color: '#e94560'}}>{currentRole.toUpperCase()}</strong></p>
+      <p className="muted-text">
+        Logged in as: <strong className="role-highlight">{currentRole.toUpperCase()}</strong>
+      </p>
+
+      {actionError && (
+        <FeedbackBanner type="error" text={actionError} onDismiss={() => setActionError(null)} />
+      )}
 
       <div className="mod-tabs">
-        <button className={`tab-btn ${activeTab === 'reports' ? 'active' : ''}`} onClick={() => setActiveTab('reports')}>
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === 'reports' ? 'active' : ''}`}
+          onClick={() => setActiveTab('reports')}
+        >
           Pending Reports ({reports.length})
         </button>
-        <button className={`tab-btn ${activeTab === 'users' ? 'active' : ''}`} onClick={() => setActiveTab('users')}>
-          User Account Directory ({users ? users.length : 0})
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === 'users' ? 'active' : ''}`}
+          onClick={() => setActiveTab('users')}
+        >
+          User Account Directory{totalUsers !== null ? ` (${totalUsers})` : ''}
         </button>
       </div>
 
-      {loading ? (
-        <p className="muted-text" style={{ padding: '2rem 0' }}>Loading...</p>
-      ) : (
-        <>
-          {activeTab === 'reports' && (
-            <div className="mod-queue-container">
-              <h3>Pending Content Reports</h3>
-              {reports.length === 0 ? (
-                <p className="muted-text" style={{ fontStyle: 'italic' }}>No reports found.</p>
-              ) : (
-                <table className="mod-table">
-                  <thead>
-                    <tr>
-                      <th>Report Info</th>
-                      <th>Player</th>
-                      <th>Server</th>
-                      <th>Review</th>
-                      <th>Reason</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {reports.map((report) => (
-                        <tr key={report._id}>
-                        <td>
-                            <div>Review by: <strong>{report.reviewOwnerUsername}</strong></div>
-                            <div style={{fontSize: '0.8rem', color: '#888'}}>Reported by: {report.reporterUsername}</div>
-                        </td>
-                        <td><strong>{report.characterName}</strong></td>
-                        <td><span className="review-world-tag">{report.server}</span></td>
-                        <td style={{ maxWidth: '300px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {report.reviewContent}
-                        </td>
-                        <td>{report.reason}</td>
-                        <td>
-                            <button 
-                            className="btn-mod approve" 
-                            onClick={() => handleReportAction(report._id, 'keep', report.reviewId)}
-                            style={{ backgroundColor: '#2f855a', color: '#fff', marginRight: '0.5rem' }}
-                            >
-                            Keep
-                            </button>
-                            <button 
-                            className="btn-mod delete"
-                            onClick={() => handleReportAction(report._id, 'delete', report.reviewId)}
-                            >
-                            Delete Review
-                            </button>
-                        </td>
-                        </tr>
-                    ))}
-                    </tbody>
-                </table>
-              )}
-            </div>
-          )}
+      {activeTab === 'reports' &&
+        (reportsLoading ? (
+          <p className="muted-text mod-loading-text">Loading...</p>
+        ) : (
+          <ReportsTable
+            reports={reports}
+            busyReportIds={busyReportIds}
+            onAction={handleReportAction}
+          />
+        ))}
 
-          {activeTab === 'users' && (
-            <div className="mod-queue-container">
-              <h3>Registered Users</h3>
-              <table className="mod-table">
-                <thead>
-                  <tr>
-                    <th>Username</th>
-                    <th>Role</th>
-                    <th>Status</th>
-                    <th>Administrative Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {users.map((account) => {
-                    const isTargetAdmin = account.role === 'admin';
-                    const isTargetStaff = account.role === 'mod' || account.role === 'admin';
-                    const isSelf = account.id === currentUser?.id;
-                    const canCurrentRoleBanTarget = currentRole === 'admin' 
-                      ? !isTargetAdmin 
-                      : (currentRole === 'mod' && !isTargetStaff);
+      {activeTab === 'users' && (
+        <UsersTable
+          users={users}
+          totalCount={totalUsers ?? users.length}
+          page={usersPage}
+          pageSize={USERS_PAGE_SIZE}
+          loading={usersLoading}
+          searchInput={searchInput}
+          currentRole={currentRole}
+          currentUserId={currentUser?.id}
+          busyUserIds={busyUserIds}
+          onSearchInputChange={setSearchInput}
+          onSearchSubmit={() => {
+            setUsersPage(1);
+            setAppliedSearch(searchInput.trim());
+          }}
+          onPageChange={setUsersPage}
+          onToggleBan={handleToggleBan}
+          onChangeRole={handleChangeRole}
+          onRequestDelete={setUserToDelete}
+        />
+      )}
 
-                    const canCurrentRoleDeleteTarget = currentRole === 'admin' && !isTargetAdmin && !isSelf;
-
-                    return (
-                        <tr key={account.id}>
-                            <td><strong>{account.username}</strong></td>
-                            <td>
-                            <span className={`role-badge ${account.role}`}>
-                                {(account.role || 'user').toUpperCase()}
-                            </span>
-                            </td>
-                            
-                            <td>
-                            <span className={`status-tag ${account.status}`}>
-                                {(account.status || 'active').toUpperCase()}
-                            </span>
-                            </td>
-
-                            <td>
-                            {currentRole === 'admin' && !isTargetAdmin && account.status === 'active' && (
-                                <button 
-                                className="btn-mod role-toggle" 
-                                onClick={() => handleChangeRole(account.id, account.role)}
-                                style={{ backgroundColor: '#4a5568', color: '#fff', marginRight: '0.5rem' }}
-                                >
-                                {account.role === 'mod' ? '❌ Demote to User' : '👑 Promote to Mod'}
-                                </button>
-                            )}
-
-                            {canCurrentRoleBanTarget && !isSelf ? (
-                                <button 
-                                className={`btn-mod ${account.status === 'active' ? 'ban' : 'unban'}`}
-                                onClick={() => handleToggleBan(account.id, account.status)}
-                                >
-                                {account.status === 'active' ? 'Ban' : 'Unban'}
-                                </button>
-                            ) : (
-                                <span style={{ color: '#4a5568', fontSize: '0.85rem', fontStyle: 'italic', padding: '0 0.5rem' }}>
-                                {isTargetAdmin ? 'Protected (Admin)' : 'Locked'}
-                                </span>
-                            )}
-                            
-                            {canCurrentRoleDeleteTarget && (
-                                <button className="btn-mod delete" onClick={() => handleDeleteUser(account.id)} style={{ marginLeft: '0.5rem' }}>
-                                Delete
-                                </button>
-                            )}
-                            </td>
-                        </tr>
-                        );
-                    })}
-                    </tbody>
-              </table>
-            </div>
-          )}
-        </>
+      {userToDelete && (
+        <Modal
+          titleId="mod-delete-title"
+          title="Delete Account"
+          onClose={() => setUserToDelete(null)}
+          closeDisabled={isDeletingUser}
+        >
+          <p>
+            Permanently erase <strong>{userToDelete.username}</strong>? This cannot be undone.
+          </p>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="modal-btn modal-btn--cancel"
+              disabled={isDeletingUser}
+              onClick={() => setUserToDelete(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="modal-btn modal-btn--danger"
+              disabled={isDeletingUser}
+              onClick={() => confirmDeleteUser(userToDelete.id)}
+            >
+              {isDeletingUser ? 'Deleting...' : 'Yes, Delete'}
+            </button>
+          </div>
+        </Modal>
       )}
     </div>
   );

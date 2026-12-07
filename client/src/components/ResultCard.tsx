@@ -7,17 +7,32 @@ interface ResultCardProps {
 }
 
 function ResultCard({ player, onClick }: ResultCardProps) {
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      onClick?.(player);
+    }
+  };
+
   return (
-    <div 
+    <article
       className="result-card"
+      role="button"
+      tabIndex={0}
+      aria-label={`View profile for ${player.characterName} on ${player.serverName}`}
       onClick={() => onClick?.(player)}
+      onKeyDown={handleKeyDown}
     >
       {/* Character Portrait */}
       <div className="result-card__portrait-container">
         {player.portrait ? (
-          <img 
-            src={player.portrait} 
+          <img
+            src={player.portrait}
             alt={`${player.characterName}'s portrait`}
+            width={80}
+            height={80}
+            loading="lazy"
+            decoding="async"
             className="result-card__portrait"
             onError={(e) => {
               e.currentTarget.style.display = 'none';
@@ -27,9 +42,10 @@ function ResultCard({ player, onClick }: ResultCardProps) {
             }}
           />
         ) : null}
-        <div 
-          className="result-card__portrait-fallback" 
+        <div
+          className="result-card__portrait-fallback"
           style={{ display: player.portrait ? 'none' : 'flex' }}
+          aria-hidden="true"
         >
           <span className="result-card__portrait-initial">
             {player.characterName.charAt(0).toUpperCase()}
@@ -38,28 +54,20 @@ function ResultCard({ player, onClick }: ResultCardProps) {
       </div>
 
       {/* Character Name */}
-      <h3 className="result-card__name">
-        {player.characterName}
-      </h3>
+      <h3 className="result-card__name">{player.characterName}</h3>
 
       {/* Basic Info */}
       <div className="result-card__info">
-        {/* Server */}
-        <p className="result-card__server">
-          {player.worldName}
-        </p>
+        <p className="result-card__server">{player.serverName}</p>
 
-        {/* Rating */}
         {player.rating ? (
           <div className="result-card__rating-container">
-            <span className="result-card__rating-star">★</span>
-            <span className="result-card__rating-score">
-              {player.rating.toFixed(1)}
+            <span className="result-card__rating-star" aria-hidden="true">
+              ★
             </span>
+            <span className="result-card__rating-score">{player.rating.toFixed(1)}</span>
             {player.reviewCount && (
-              <span className="result-card__rating-count">
-                ({player.reviewCount})
-              </span>
+              <span className="result-card__rating-count">({player.reviewCount})</span>
             )}
           </div>
         ) : (
@@ -68,7 +76,7 @@ function ResultCard({ player, onClick }: ResultCardProps) {
           </div>
         )}
       </div>
-    </div>
+    </article>
   );
 }
 
