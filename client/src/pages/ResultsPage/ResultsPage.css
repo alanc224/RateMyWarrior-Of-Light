@@ -126,15 +126,6 @@
   font-family: var(--font-body);
 }
 
-.results-page__loading-tip {
-  color: var(--color-text-subtle);
-  font-size: 0.875rem;
-  max-width: 400px;
-  text-align: center;
-  margin-top: 0.5rem;
-  font-family: var(--font-body);
-}
-
 .pagination {
   display: flex;
   justify-content: center;

@@ -161,8 +161,7 @@ function ResultsPage() {
     return (
       <div className="results-page__loading" role="status">
         <div className="results-page__spinner"></div>
-        <p className="results-page__loading-message">Searching Lodestone...</p>
-        <p className="results-page__loading-tip">May take a while if the server is booting up.</p>
+        <p className="results-page__loading-message">Loading</p>
       </div>
     );
   }

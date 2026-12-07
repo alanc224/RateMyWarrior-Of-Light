@@ -117,6 +117,60 @@ textarea {
   opacity: 0.5;
 }
 
+/* ==================== AUTH BUTTON PLACEHOLDERS ==================== */
+.account-btn-skeleton {
+  display: inline-block;
+  min-height: 48px;
+  border-radius: 1rem;
+  background: rgba(160, 193, 209, 0.12);
+  border: 2px solid rgba(15, 52, 96, 0.7);
+  animation: account-skeleton-pulse 1.4s ease-in-out infinite;
+}
+
+.account-btn-skeleton--primary {
+  width: 108px;
+  background: rgba(233, 69, 96, 0.18);
+  border-color: rgba(233, 69, 96, 0.35);
+}
+
+.account-btn-skeleton--secondary {
+  width: 92px;
+  border-color: transparent;
+}
+
+.account-btn-enter {
+  animation: account-btn-fade-in 0.18s ease-out;
+}
+
+@keyframes account-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.8;
+  }
+}
+
+@keyframes account-btn-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 768px) {
+  .account-btn-skeleton--header.account-btn-skeleton--primary {
+    width: 74px;
+  }
+
+  .account-btn-skeleton--header.account-btn-skeleton--secondary {
+    width: 64px;
+  }
+}
+
 /* ==================== SHARED BANNERS ==================== */
 .feedback-banner {
   display: flex;
