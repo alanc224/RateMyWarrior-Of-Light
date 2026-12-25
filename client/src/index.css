@@ -40,13 +40,18 @@
   box-sizing: border-box;
 }
 
+html,
+body {
+  overscroll-behavior-y: none;
+}
+
 html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
 }
 
 body {
-  background: linear-gradient(135deg, var(--color-bg-dark) 0%, var(--color-bg-mid) 100%);
+  background: var(--gradient-bg);
   color: var(--color-text);
   min-height: 100vh;
   font-family: var(--font-body);
@@ -89,7 +94,7 @@ textarea {
   min-height: 48px;
   min-width: 48px;
   padding: 0.9rem 2.5rem;
-  background: linear-gradient(135deg, var(--color-accent) 0%, var(--color-border) 100%);
+  background: var(--gradient-accent);
   color: var(--color-text);
   border: 2px solid var(--color-accent);
   border-radius: 0.5rem;
@@ -195,6 +200,12 @@ textarea {
   color: var(--color-accent-light);
 }
 
+.feedback-banner--info {
+  background: rgba(255, 165, 2, 0.12);
+  border: 1px solid var(--color-warning);
+  color: #ffd27f;
+}
+
 .feedback-banner__dismiss {
   min-width: 48px;
   min-height: 48px;
@@ -225,6 +236,8 @@ textarea {
   padding: 1.5rem;
   width: 100%;
   max-width: 420px;
+  max-height: 90dvh;
+  overflow-y: auto;
   text-align: center;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
 }
@@ -241,6 +254,28 @@ textarea {
   color: var(--color-text-dashboard-body);
   margin-bottom: 1.25rem;
   font-size: 0.95rem;
+}
+
+.modal-card .modal-error {
+  margin: 0.75rem 0 0;
+  color: var(--color-accent-light);
+  font-weight: 600;
+}
+
+/* A button that looks like inline link text */
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  color: var(--color-accent-light);
 }
 
 .modal-actions {
@@ -269,7 +304,14 @@ textarea {
   color: var(--color-text);
 }
 
-.modal-btn--danger:disabled {
+.modal-btn--confirm {
+  background-color: var(--color-success);
+  border: none;
+  color: var(--color-bg-dashboard);
+}
+
+.modal-btn--danger:disabled,
+.modal-btn--confirm:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }

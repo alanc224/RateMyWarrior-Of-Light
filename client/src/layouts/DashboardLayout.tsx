@@ -1,17 +1,23 @@
 import React from 'react';
-import { Link, Navigate } from 'react-router-dom';
+import { NavLink, Navigate, useLocation } from 'react-router-dom';
 import { useUserRole } from '../hooks/useUserRole';
 import './DashboardLayout.css';
 
 const DashboardLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const location = useLocation();
   const { user, isLoaded, isSignedIn, role, isStaff, isAdmin } = useUserRole();
 
   if (!isLoaded) {
-    return <div className="dashboard-loading">Loading profile...</div>;
+    return (
+      <div className="dashboard-loading" role="status">
+        Loading profile...
+      </div>
+    );
   }
 
   if (!isSignedIn) {
-    return <Navigate to="/" state={{ showLogin: true }} replace />;
+    const from = `${location.pathname}${location.search}`;
+    return <Navigate to="/" state={{ showLogin: true, from }} replace />;
   }
 
   return (
@@ -19,14 +25,14 @@ const DashboardLayout: React.FC<{ children: React.ReactNode }> = ({ children }) 
       <div className="dashboard-main-area">
         <aside className="dashboard-sidebar">
           <div className="profile-brief">
-            <h3>{user?.username || 'Warrior of Light'}</h3>
+            <p className="profile-brief__name">{user?.username || 'Warrior of Light'}</p>
             <span className={`role-badge ${role}`}>{role.toUpperCase()}</span>
           </div>
 
           <nav className="sidebar-nav" aria-label="Dashboard navigation">
-            <Link to="/profile">My Profile</Link>
-            {isStaff && <Link to="/mod-panel">Moderator Tools</Link>}
-            {isAdmin && <Link to="/admin-panel">Admin Dashboard</Link>}
+            <NavLink to="/profile">My Profile</NavLink>
+            {isStaff && <NavLink to="/mod-panel">Moderator Tools</NavLink>}
+            {isAdmin && <NavLink to="/admin-panel">Admin Dashboard</NavLink>}
           </nav>
         </aside>
 

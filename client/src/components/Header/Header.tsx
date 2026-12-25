@@ -1,5 +1,5 @@
 import { useNavigate, Link } from 'react-router-dom';
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import Logo from '../../assets/homepage/logo-nav.webp';
 import './Header.css';
 import WorldSelector from '../WorldSelector/WorldSelector';
@@ -14,6 +14,19 @@ const Header = () => {
   const [searchWorld, setSearchWorld] = useState('');
   const [isMobileSearchActive, setIsMobileSearchActive] = useState(false);
 
+  // Close mobile search bar if viewport widens past the mobile breakpoint while open
+  useEffect(() => {
+    if (!isMobileSearchActive) return;
+
+    const handleResize = () => {
+      if (window.innerWidth > 768) {
+        setIsMobileSearchActive(false);
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [isMobileSearchActive]);
+
   // The world is optional; searching without one covers every world
   const isSearchDisabled = !searchName.trim();
 
@@ -27,10 +40,10 @@ const Header = () => {
   const handleSelectSuggestion = (suggestion: CharacterSuggestion) => {
     setSearchName('');
     setIsMobileSearchActive(false);
-    navigate(`/detailpage/${encodeURIComponent(suggestion.id)}`);
+    navigate(`/detailpage/${encodeURIComponent(suggestion.id)}`, { state: suggestion });
   };
 
-  const searchInput = (autoFocus = false) => (
+  const searchInput = (focusOnMount = false) => (
     <CharacterSearchInput
       value={searchName}
       onChange={setSearchName}
@@ -41,13 +54,13 @@ const Header = () => {
       ariaLabel="Character name"
       wrapperClassName="header-search-field"
       inputClassName="header-input"
-      autoFocus={autoFocus}
+      focusOnMount={focusOnMount}
     />
   );
 
   const worldPicker = (
     <WorldSelector
-      ariaLabel="Select world (optional)"
+      ariaLabel="Select world"
       value={searchWorld}
       onChange={setSearchWorld}
       placeholder="Any world (optional)"
@@ -91,7 +104,7 @@ const Header = () => {
             className="header-mobile-trigger-btn"
             onClick={() => setIsMobileSearchActive(true)}
           >
-            🔍
+            <span aria-hidden="true">🔍</span>
           </button>
         </>
       ) : (
@@ -104,7 +117,7 @@ const Header = () => {
               className="header-close-search-btn"
               onClick={() => setIsMobileSearchActive(false)}
             >
-              ✕
+              <span aria-hidden="true">✕</span>
             </button>
           </div>
 

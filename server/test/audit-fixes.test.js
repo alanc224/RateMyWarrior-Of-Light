@@ -1,0 +1,625 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+
+process.env.SALT = process.env.SALT || 'integration-test-salt';
+process.env.CLERK_SECRET_KEY = process.env.CLERK_SECRET_KEY || 'sk_test_unit_mock_key';
+
+const express = require('express');
+const { clerkClient } = require('@clerk/express');
+
+const ReviewModel = require('../models/reviews');
+const Character = require('../models/players');
+const ReportModel = require('../models/report');
+const UserModel = require('../models/users');
+const reviewRoutes = require('../routes/reviewRoutes');
+const playerRoutes = require('../routes/playerRoutes');
+const modRoutes = require('../routes/modRoutes');
+const characterRoutes = require('../routes/characterRoutes');
+const auth = require('../middleware/auth');
+const hashing = require('../utils/hashing');
+const characters = require('../services/characters');
+const reviewsService = require('../services/reviews');
+const searchCache = require('../services/searchCache');
+const mongoose = require('mongoose');
+const RateLimitHit = require('../models/rateLimitHit');
+const { MongoRateLimitStore } = require('../middleware/mongoRateLimitStore');
+const { normalizeEmail, emailLookupCandidates } = require('../utils/email');
+const { isValidSearchName, normalizeValidWorld } = require('../utils/validation');
+
+const realFetch = global.fetch;
+// Mocks only requests to the fake proxy; everything else (calls to the local test server) is real
+const mockProxyFetch = (t, handler) =>
+    t.mock.method(global, 'fetch', async (url, opts) =>
+        String(url).startsWith('http://proxy.test') ? handler(url, opts) : realFetch(url, opts)
+    );
+
+function buildTestApp() {
+    const app = express();
+    app.use(express.json());
+    app.use((req, res, next) => {
+        const userId = req.headers['x-test-user-id'] || null;
+        req.auth = () => ({ userId, sessionClaims: { banned: false }, tokenType: 'session_token' });
+        next();
+    });
+    app.use('/api/characters', characterRoutes);
+    app.use('/api/reviews', reviewRoutes);
+    app.use('/api/players', playerRoutes);
+    app.use('/api/mod', auth.requireRole('mod', 'admin'), modRoutes);
+    app.use((err, req, res, next) => {
+        if (res.headersSent) return next(err);
+        if (err?.expose && Number.isInteger(err.status)) {
+            return res.status(err.status).json({ error: err.message });
+        }
+        res.status(500).json({ error: 'Internal server error.' });
+    });
+    return app;
+}
+
+async function withServer(app, fn) {
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+        await fn(`http://127.0.0.1:${port}`);
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+}
+
+// Minimal async-iterable cursor for UserModel.find().lean().batchSize().cursor()
+const cursorOf = (docs) => ({
+    lean: () => ({
+        batchSize: () => ({
+            cursor: () => ({
+                async *[Symbol.asyncIterator]() {
+                    yield* docs;
+                }
+            })
+        })
+    })
+});
+
+test('sanitizeImageUrl only keeps https Lodestone-hosted images', () => {
+    const { sanitizeImageUrl } = characters;
+    assert.equal(
+        sanitizeImageUrl('https://img2.finalfantasyxiv.com/f/abc.jpg'),
+        'https://img2.finalfantasyxiv.com/f/abc.jpg'
+    );
+    assert.equal(sanitizeImageUrl('http://img2.finalfantasyxiv.com/f/abc.jpg'), '');
+    assert.equal(sanitizeImageUrl('https://evil.example/finalfantasyxiv.com.jpg'), '');
+    assert.equal(sanitizeImageUrl('https://finalfantasyxiv.com.evil.example/a.jpg'), '');
+    assert.equal(sanitizeImageUrl('javascript:alert(1)'), '');
+    assert.equal(sanitizeImageUrl(''), '');
+    assert.equal(sanitizeImageUrl(undefined), '');
+});
+
+test('ensureCharacter serves stale data in background mode and backs off after a failed refresh', async (t) => {
+    characters.clearCharacterCooldowns();
+    const stale = { _id: '777', name: 'Old Name', server: 'Odin', updatedAt: new Date(Date.now() - 48 * 3600 * 1000) };
+
+    let fetchCalls = 0;
+    mockProxyFetch(t, async () => {
+        fetchCalls++;
+        return new Response('down', { status: 500 });
+    });
+    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+
+    // Background mode returns the stale doc immediately
+    const result = await characters.ensureCharacter('777', stale, { background: true });
+    assert.equal(result, stale);
+    // Let the background refresh settle
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(fetchCalls, 1);
+
+    // During the failure cooldown, no further upstream calls are made
+    const again = await characters.ensureCharacter('777', stale);
+    assert.equal(again, stale);
+    assert.equal(fetchCalls, 1);
+
+    // Unknown IDs that fail are negatively cached too
+    await assert.rejects(characters.ensureCharacter('888', null), { status: 502 });
+    await assert.rejects(characters.ensureCharacter('888', null), { status: 502 });
+    assert.equal(fetchCalls, 2);
+    characters.clearCharacterCooldowns();
+});
+
+test('character search negatively caches upstream failures and maps 503/400', async (t) => {
+    searchCache.clearSearchCache();
+    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    let calls = 0;
+    let nextStatus = 503;
+    mockProxyFetch(t, async () => {
+        calls++;
+        return new Response('{}', { status: nextStatus });
+    });
+
+    await withServer(buildTestApp(), async (baseUrl) => {
+        const first = await fetch(`${baseUrl}/api/characters?name=Shin&world=Odin`);
+        assert.equal(first.status, 503);
+        const second = await fetch(`${baseUrl}/api/characters?name=Shin&world=Odin`);
+        assert.equal(second.status, 503);
+        assert.equal(calls, 1, 'second failure should come from the negative cache');
+
+        nextStatus = 400;
+        const bad = await fetch(`${baseUrl}/api/characters?name=a+b+c&world=Odin`);
+        assert.equal(bad.status, 400);
+    });
+    searchCache.clearSearchCache();
+});
+
+test('GET /api/reviews/:id/reviews returns paginated reviews, server stats, and caller vote without loading vote arrays', async (t) => {
+    auth.clearAuthCaches();
+    const voterId = 'user_voterabc';
+    const charId = '8165427';
+    const reviewA = '64b7f0c2a1b2c3d4e5f60701';
+    const reviewB = '64b7f0c2a1b2c3d4e5f60702';
+    t.mock.method(clerkClient.users, 'getUser', async (id) => ({ id, banned: false }));
+
+    let reviewPipeline = null;
+    t.mock.method(ReviewModel, 'aggregate', async (p) => {
+        if (p.some((stage) => stage.$group)) {
+            return [
+                {
+                    totalReviews: 2,
+                    totalScore: 7,
+                    playAgainCount: 1,
+                    recommendCount: 1,
+                    r5: 1,
+                    r4: 0,
+                    r3: 0,
+                    r2: 1,
+                    r1: 0
+                }
+            ];
+        }
+        reviewPipeline = p;
+        return [
+            {
+                _id: reviewA,
+                character_id: charId,
+                hash_user: 'x',
+                rating: 5,
+                comment: 'a',
+                date: new Date('2026-01-02T00:00:00Z'),
+                upvotes: 3,
+                downvotes: 1
+            },
+            {
+                _id: reviewB,
+                character_id: charId,
+                hash_user: 'y',
+                rating: 2,
+                comment: 'b',
+                date: new Date('2026-01-01T00:00:00Z'),
+                upvotes: 0,
+                downvotes: 2
+            }
+        ];
+    });
+    t.mock.method(ReviewModel, 'exists', async () => null);
+    const finds = [];
+    t.mock.method(ReviewModel, 'find', (filter) => {
+        finds.push(filter);
+        const isUp = Boolean(filter.upvotedBy);
+        const hashes = (filter.upvotedBy || filter.downvotedBy).$in;
+        return {
+            lean: async () => {
+                if (isUp && hashes.includes(hashing.voteHash(voterId, reviewA))) return [{ _id: reviewA }];
+                if (!isUp && hashes.includes(hashing.voteHash(voterId, reviewB))) return [{ _id: reviewB }];
+                return [];
+            }
+        };
+    });
+
+    await withServer(buildTestApp(), async (baseUrl) => {
+        const anon = await fetch(`${baseUrl}/api/reviews/${charId}/reviews?limit=1`);
+        const anonBody = await anon.json();
+        assert.equal(anonBody.reviews.length, 1);
+        assert.equal(anonBody.hasMore, true);
+        assert.ok(anonBody.nextCursor);
+        assert.equal(anonBody.stats.totalReviews, 2);
+        assert.equal(anonBody.stats.roundedAverage, 3.5);
+        assert.deepEqual(anonBody.stats.dynamicRatings, [1, 0, 0, 1, 0]);
+        assert.equal(anonBody.reviews[0].upvotes, 3);
+        assert.equal(anonBody.reviews[0].userVote, null);
+        assert.equal(finds.length, 0, 'anonymous requests should not look up votes');
+        assert.ok(JSON.stringify(reviewPipeline).includes('$size'));
+
+        const signedIn = await fetch(`${baseUrl}/api/reviews/${charId}/reviews`, {
+            headers: { 'x-test-user-id': voterId }
+        });
+        const body = await signedIn.json();
+        assert.equal(body.reviews[0].userVote, 'up');
+        assert.equal(body.reviews[1].userVote, 'down');
+        assert.equal(body.reviews[1].downvotes, 2);
+        assert.equal(body.reviews[0].hash_user, undefined);
+        assert.equal(body.hasOwnReview, false);
+
+        const badCursor = await fetch(`${baseUrl}/api/reviews/${charId}/reviews?cursor=not-valid`);
+        assert.equal(badCursor.status, 400);
+    });
+});
+
+test('mod reports resolve authors in memory, keep dismisses all reports, and ban is idempotent', async (t) => {
+    auth.clearAuthCaches();
+    reviewsService.clearUsernameIndex();
+    const authorId = 'user_author1';
+    const reviewId = '64b7f0c2a1b2c3d4e5f60799';
+    const roles = { user_mod1: 'mod', user_admin1: 'admin', user_target1: 'user' };
+    let targetBanned = false;
+
+    t.mock.method(clerkClient.users, 'getUser', async (id) => ({
+        id,
+        username: id === 'user_target1' ? 'Target' : id,
+        banned: id === 'user_target1' ? targetBanned : false,
+        publicMetadata: { role: roles[id] || 'user' }
+    }));
+    let banCalls = 0;
+    t.mock.method(clerkClient.users, 'banUser', async () => {
+        banCalls++;
+        targetBanned = true;
+    });
+    t.mock.method(clerkClient.users, 'getUserList', async () => ({
+        data: [{ id: 'user_target1', username: 'Target', publicMetadata: {}, emailAddresses: [] }],
+        totalCount: 1
+    }));
+    t.mock.method(UserModel, 'updateOne', async () => ({ acknowledged: true }));
+    t.mock.method(UserModel, 'find', () => cursorOf([{ clerkId: authorId, username: 'AuthorName' }]));
+
+    t.mock.method(ReportModel, 'find', () => ({
+        sort: () => ({
+            limit: () => ({
+                lean: async () => [
+                    {
+                        _id: '64b7f0c2a1b2c3d4e5f60aaa',
+                        reviewId,
+                        reason: 'Spam or Advertising',
+                        characterName: 'Shin Sakura',
+                        server: 'Faerie',
+                        reviewContent: 'old text',
+                        reporterUserId: 'user_reporter',
+                        reporterUsername: 'Reporter',
+                        timestamp: new Date()
+                    }
+                ]
+            })
+        })
+    }));
+    t.mock.method(ReportModel, 'countDocuments', async () => 250);
+    t.mock.method(ReviewModel, 'find', () => ({
+        lean: async () => [
+            { _id: reviewId, global_user_hash: hashing.globalUserHash(authorId), comment: 'current text' }
+        ]
+    }));
+    t.mock.method(ReportModel, 'findById', () => ({ lean: async () => ({ reviewId }) }));
+    let deleteManyFilter = null;
+    t.mock.method(ReportModel, 'deleteMany', async (filter) => {
+        deleteManyFilter = filter;
+        return { deletedCount: 3 };
+    });
+
+    await withServer(buildTestApp(), async (baseUrl) => {
+        const modHeaders = { 'Content-Type': 'application/json', 'x-test-user-id': 'user_mod1' };
+
+        const reportsRes = await fetch(`${baseUrl}/api/mod/reports`, { headers: modHeaders });
+        assert.equal(reportsRes.status, 200);
+        const { reports, totalCount } = await reportsRes.json();
+        assert.equal(totalCount, 250);
+        assert.equal(reports[0].reviewOwnerUsername, 'AuthorName');
+        assert.equal(reports[0].reviewContent, 'current text');
+        assert.equal(reports[0].reporterUserId, undefined);
+
+        const keepRes = await fetch(`${baseUrl}/api/mod/reports/64b7f0c2a1b2c3d4e5f60aaa`, {
+            method: 'POST',
+            headers: modHeaders,
+            body: JSON.stringify({ action: 'keep' })
+        });
+        assert.equal(keepRes.status, 200);
+        assert.deepEqual(deleteManyFilter, { reviewId });
+
+        // Mods cannot look accounts up by email
+        const emailSearch = await fetch(`${baseUrl}/api/mod/users?query=someone%40example.com`, {
+            headers: modHeaders
+        });
+        assert.equal(emailSearch.status, 400);
+
+        // Explicit desired state: banning twice only calls Clerk once
+        for (let i = 0; i < 2; i++) {
+            const banRes = await fetch(`${baseUrl}/api/mod/users/user_target1/toggle-ban`, {
+                method: 'PATCH',
+                headers: modHeaders,
+                body: JSON.stringify({ banned: true })
+            });
+            assert.equal(banRes.status, 200);
+            assert.equal((await banRes.json()).status, 'banned');
+        }
+        assert.equal(banCalls, 1);
+    });
+    auth.clearAuthCaches();
+});
+
+test('username index rebuilds once and answers lookups from memory', async (t) => {
+    reviewsService.clearUsernameIndex();
+    let scans = 0;
+    t.mock.method(UserModel, 'find', () => {
+        scans++;
+        return cursorOf([
+            { clerkId: 'user_one', username: 'One' },
+            { clerkId: 'user_two', username: 'Two' }
+        ]);
+    });
+    const h1 = hashing.globalUserHash('user_one');
+    const h2 = hashing.globalUserHash('user_two');
+    assert.equal(await reviewsService.findUsernameByGlobalHash(h1), 'One');
+    assert.equal(await reviewsService.findUsernameByGlobalHash(h2), 'Two');
+    assert.equal(scans, 1);
+
+    reviewsService.noteUsername('user_three', 'Three');
+    assert.equal(await reviewsService.findUsernameByGlobalHash(hashing.globalUserHash('user_three')), 'Three');
+    reviewsService.forgetUsername('user_one');
+    // Unknown hash within the min rebuild window does not trigger another scan
+    assert.equal(await reviewsService.findUsernameByGlobalHash(h1), null);
+    assert.equal(scans, 1);
+    reviewsService.clearUsernameIndex();
+});
+
+test('recently deleted users are tracked so late webhooks cannot resurrect them', () => {
+    auth.clearAuthCaches();
+    assert.equal(auth.isRecentlyDeleted('user_gone1'), false);
+    auth.markUserDeleted('user_gone1');
+    assert.equal(auth.isRecentlyDeleted('user_gone1'), true);
+    assert.equal(auth.isRecentlyBanned('user_gone1'), true);
+    auth.clearAuthCaches();
+});
+
+test('character refresh stores sanitized portraits from the Lodestone', async (t) => {
+    characters.clearCharacterCooldowns();
+    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    mockProxyFetch(
+        t,
+        async () =>
+            new Response(
+                JSON.stringify({ Name: 'Shin Sakura', World: 'Faerie', Avatar: 'http://insecure.example/a.jpg' }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+    );
+    let saved = null;
+    t.mock.method(Character, 'findByIdAndUpdate', async (id, details) => {
+        saved = details;
+        return { _id: id, ...details };
+    });
+    const result = await characters.ensureCharacter('999', null);
+    assert.equal(result.name, 'Shin Sakura');
+    assert.equal(saved.portrait, '');
+    characters.clearCharacterCooldowns();
+});
+
+test('hashing uses domain-separated HMAC-SHA256 v2 and supports legacy v1 dual-read and rotation', () => {
+    const prevV1 = process.env.SALT_V1;
+    const prevV2 = process.env.SALT_V2;
+    const prevLegacy = process.env.ALLOW_LEGACY_HASHES;
+    try {
+        delete process.env.SALT_V1;
+        delete process.env.SALT_V2;
+        delete process.env.ALLOW_LEGACY_HASHES;
+
+        const g2 = hashing.globalUserHash('user_abc');
+        const g1 = hashing.legacyGlobalUserHash('user_abc');
+        assert.ok(hashing.isV2Hash(g2));
+        assert.ok(!hashing.isV2Hash(g1));
+        assert.notEqual(g2, g1);
+
+        // Domain separation: global vs character vs vote never collide even with crafted inputs
+        assert.notEqual(hashing.globalUserHash('user_a\01'), hashing.characterUserHash('user_a', '1'));
+        assert.notEqual(hashing.characterUserHash('user_a', 'r1'), hashing.voteHash('user_a', 'r1'));
+
+        // Dual-read includes both v2 and v1
+        assert.deepEqual(hashing.allGlobalUserHashes('user_abc'), [g2, g1]);
+
+        // Ownership accepts both v2 and legacy v1
+        const legacyReview = { character_id: '123', hash_user: hashing.legacyCharacterUserHash('user_abc', '123') };
+        const v2Review = { character_id: '123', hash_user: hashing.characterUserHash('user_abc', '123') };
+        assert.equal(hashing.isReviewOwner(legacyReview, 'user_abc'), true);
+        assert.equal(hashing.isReviewOwner(v2Review, 'user_abc'), true);
+        assert.equal(hashing.isReviewOwner(legacyReview, 'user_other'), false);
+
+        // Key rotation: SALT_V1 + SALT_V2 keep v1 matching while issuing new v2 hashes
+        process.env.SALT_V1 = process.env.SALT;
+        process.env.SALT_V2 = 'brand-new-salt-v2';
+        assert.notEqual(hashing.globalUserHash('user_abc'), g2);
+        assert.equal(hashing.legacyGlobalUserHash('user_abc'), g1);
+        assert.equal(hashing.isReviewOwner(legacyReview, 'user_abc'), true);
+
+        // Disabling legacy hashes rejects v1 reviews
+        process.env.ALLOW_LEGACY_HASHES = 'false';
+        assert.equal(hashing.isReviewOwner(legacyReview, 'user_abc'), false);
+        assert.deepEqual(hashing.allGlobalUserHashes('user_abc'), [hashing.globalUserHash('user_abc')]);
+    } finally {
+        if (prevV1 === undefined) delete process.env.SALT_V1;
+        else process.env.SALT_V1 = prevV1;
+        if (prevV2 === undefined) delete process.env.SALT_V2;
+        else process.env.SALT_V2 = prevV2;
+        if (prevLegacy === undefined) delete process.env.ALLOW_LEGACY_HASHES;
+        else process.env.ALLOW_LEGACY_HASHES = prevLegacy;
+    }
+});
+
+test('PUT /api/reviews/:id lazily upgrades legacy v1 hashes, preserves original date, sets editedAt, and resets votes', async (t) => {
+    auth.clearAuthCaches();
+    const userId = 'user_legacy1';
+    const charId = '8165427';
+    const reviewId = '64b7f0c2a1b2c3d4e5f60811';
+    const originalDate = new Date('2025-06-01T12:00:00.000Z');
+
+    t.mock.method(clerkClient.users, 'getUser', async () => ({ id: userId, banned: false }));
+
+    let saved = false;
+    const legacyDoc = {
+        _id: reviewId,
+        character_id: charId,
+        hash_user: hashing.legacyCharacterUserHash(userId, charId),
+        global_user_hash: hashing.legacyGlobalUserHash(userId),
+        hashVersion: 1,
+        rating: 1,
+        comment: 'bad review',
+        date: originalDate,
+        editedAt: null,
+        upvotedBy: ['v2:abc'],
+        downvotedBy: ['v2:def', 'v2:ghi'],
+        voteCount: 3,
+        playAgain: false,
+        recommend: false,
+        contentType: 'Dungeon',
+        async save() {
+            saved = true;
+        }
+    };
+    t.mock.method(ReviewModel, 'findById', async () => legacyDoc);
+
+    await withServer(buildTestApp(), async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/reviews/${reviewId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', 'x-test-user-id': userId },
+            body: JSON.stringify({
+                rating: 5,
+                reviewText: 'updated good review',
+                playAgain: true,
+                recommend: true,
+                contentType: 'Raid'
+            })
+        });
+        assert.equal(res.status, 200);
+        assert.equal(saved, true);
+        assert.equal(legacyDoc.hashVersion, hashing.CURRENT_HASH_VERSION);
+        assert.equal(legacyDoc.hash_user, hashing.characterUserHash(userId, charId));
+        assert.equal(legacyDoc.global_user_hash, hashing.globalUserHash(userId));
+        assert.equal(legacyDoc.date, originalDate, 'original post date must be preserved');
+        assert.ok(legacyDoc.editedAt instanceof Date);
+        assert.deepEqual(legacyDoc.upvotedBy, []);
+        assert.deepEqual(legacyDoc.downvotedBy, []);
+        assert.equal(legacyDoc.voteCount, 0);
+    });
+});
+
+test('MongoRateLimitStore falls back to memory when disconnected and uses atomic pipeline when connected', async (t) => {
+    const store = new MongoRateLimitStore('test');
+    store.init({ windowMs: 60_000 });
+    t.after(() => store.shutdown());
+
+    // Disconnected -> MemoryStore fallback
+    const mem1 = await store.increment('127.0.0.1');
+    const mem2 = await store.increment('127.0.0.1');
+    assert.equal(mem1.totalHits, 1);
+    assert.equal(mem2.totalHits, 2);
+
+    // Connected -> Mongo atomic findOneAndUpdate with updatePipeline & returnDocument: 'after'
+    const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+    t.after(() => {
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete mongoose.connection.readyState;
+    });
+
+    let seenOpts = null;
+    let seenFilter = null;
+    t.mock.method(RateLimitHit, 'findOneAndUpdate', async (filter, update, opts) => {
+        seenFilter = filter;
+        seenOpts = opts;
+        assert.ok(Array.isArray(update), 'expected aggregation update pipeline');
+        return { _id: filter._id, hits: 3, expiresAt: new Date(Date.now() + 60_000) };
+    });
+
+    const dbRes = await store.increment('203.0.113.5');
+    assert.deepEqual(seenFilter, { _id: 'test:203.0.113.5' });
+    assert.equal(seenOpts.updatePipeline, true);
+    assert.equal(seenOpts.returnDocument, 'after');
+    assert.equal(seenOpts.upsert, true);
+    assert.equal(dbRes.totalHits, 3);
+    assert.ok(dbRes.resetTime instanceof Date);
+});
+
+test('normalizeEmail canonicalizes well-known provider aliases and leaves unknown domains intact', () => {
+    assert.equal(normalizeEmail('A.lice+spam@googlemail.com'), 'alice@gmail.com');
+    assert.equal(normalizeEmail('  a.l.i.c.e@GMAIL.COM '), 'alice@gmail.com');
+    assert.equal(normalizeEmail('bob+alt@outlook.com'), 'bob@outlook.com');
+    assert.equal(normalizeEmail('carol+tag@proton.me'), 'carol@proton.me');
+    assert.equal(normalizeEmail('dave+1@icloud.com'), 'dave@icloud.com');
+    assert.equal(normalizeEmail('f.irst+tag@custom-domain.org'), 'f.irst+tag@custom-domain.org');
+    assert.deepEqual(emailLookupCandidates('A.lice+1@gmail.com'), ['alice@gmail.com', 'a.lice+1@gmail.com']);
+});
+
+test('FFXIV character search name and world allowlist reject junk while accepting all regions', () => {
+    assert.equal(isValidSearchName("Y'shtola Rhul"), true);
+    assert.equal(isValidSearchName('G-raha Tia'), true);
+    assert.equal(isValidSearchName('"Shin Sakura"'), true);
+    assert.equal(isValidSearchName('Shin'), true);
+    assert.equal(isValidSearchName('One Two Three'), false);
+    assert.equal(isValidSearchName('Bad123'), false);
+    assert.equal(isValidSearchName('TooLongNameOver15Chars'), false);
+    assert.equal(isValidSearchName('クラウド'), false);
+
+    assert.equal(normalizeValidWorld(''), '');
+    assert.equal(normalizeValidWorld('faerie'), 'Faerie');
+    assert.equal(normalizeValidWorld('TONBERRY'), 'Tonberry'); // JP
+    assert.equal(normalizeValidWorld('shiva'), 'Shiva'); // EU
+    assert.equal(normalizeValidWorld('ravana'), 'Ravana'); // OC
+    assert.equal(normalizeValidWorld('_dc_mana'), '_dc_Mana'); // JP DC
+    assert.equal(normalizeValidWorld('NotARealWorld'), null);
+    assert.equal(normalizeValidWorld('_dc_FakeDC'), null);
+});
+
+test('characterIndexFields and buildIndexedSuggestionQuery build lowercase B-tree prefix queries', () => {
+    const playerRoutes = require('../routes/playerRoutes');
+    assert.deepEqual(Character.characterIndexFields('Shin Sakura', 'Faerie (Aether)'), {
+        firstLower: 'shin',
+        lastLower: 'sakura',
+        serverLower: 'faerie'
+    });
+
+    const oneWord = playerRoutes.buildIndexedSuggestionQuery('Shi', 'Faerie');
+    assert.equal(oneWord.filter.serverLower, 'faerie');
+    assert.ok(oneWord.filter.firstLower.test('shin'));
+    assert.ok(!oneWord.filter.firstLower.test('kenshin'));
+
+    const twoWords = playerRoutes.buildIndexedSuggestionQuery('Shin Sak', '');
+    assert.equal(twoWords.filter.firstLower, 'shin');
+    assert.ok(twoWords.filter.lastLower.test('sakura'));
+    assert.equal(twoWords.filter.serverLower, undefined);
+});
+
+test('removeAllVotesForUser cleans indexed UserVote entries in O(K) without scanning all reviews', async (t) => {
+    const UserVoteModel = require('../models/userVote');
+    const prevSkip = process.env.SKIP_LEGACY_VOTE_SCAN;
+    process.env.SKIP_LEGACY_VOTE_SCAN = 'true';
+    t.after(() => {
+        if (prevSkip === undefined) delete process.env.SKIP_LEGACY_VOTE_SCAN;
+        else process.env.SKIP_LEGACY_VOTE_SCAN = prevSkip;
+    });
+
+    const reviewIds = ['64b7f0c2a1b2c3d4e5f60901', '64b7f0c2a1b2c3d4e5f60902'];
+    t.mock.method(UserVoteModel, 'find', () => ({
+        lean: async () => reviewIds.map((reviewId) => ({ reviewId }))
+    }));
+
+    let bulkOps = null;
+    t.mock.method(ReviewModel, 'bulkWrite', async (ops) => {
+        bulkOps = ops;
+        return { modifiedCount: ops.length };
+    });
+    let deletedVoterFilter = null;
+    t.mock.method(UserVoteModel, 'deleteMany', async (filter) => {
+        deletedVoterFilter = filter;
+        return { deletedCount: 2 };
+    });
+
+    const removed = await reviewsService.removeAllVotesForUser('user_deleted1');
+    assert.equal(removed, 2);
+    assert.equal(bulkOps.length, 2);
+    assert.deepEqual(
+        bulkOps.map((op) => op.updateOne.filter._id),
+        reviewIds
+    );
+    assert.ok(Array.isArray(deletedVoterFilter.voterHash.$in));
+});

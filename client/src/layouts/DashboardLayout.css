@@ -37,7 +37,7 @@
   border-bottom: 1px solid var(--color-border-dashboard);
 }
 
-.profile-brief h3 {
+.profile-brief__name {
   margin: 0;
   font-size: 1.1rem;
   font-weight: 600;
@@ -90,10 +90,18 @@
     color 0.2s ease;
 }
 
-.sidebar-nav a:hover {
+.sidebar-nav a:hover,
+.sidebar-nav a.active {
   background-color: var(--color-surface-dashboard-hover);
   color: var(--color-text);
+}
+
+.sidebar-nav a:hover {
   transform: translateX(4px);
+}
+
+.sidebar-nav a.active {
+  border-left: 3px solid var(--color-accent-light);
 }
 
 .dashboard-content {
@@ -103,6 +111,7 @@
   background-color: var(--color-bg-dashboard);
 }
 
+.page-content h1,
 .page-content h2 {
   margin: 0 0 0.5rem 0;
   font-size: clamp(1.4rem, 1.2rem + 0.8vw, 1.75rem);
@@ -131,8 +140,22 @@
   transition: opacity 0.2s ease;
 }
 
-.btn-mod:hover {
+.btn-mod:hover:not(:disabled) {
   opacity: 0.9;
+}
+
+.btn-mod:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.review-world-tag {
+  font-size: 0.8rem;
+  color: var(--color-text-dashboard-muted);
+  background-color: var(--color-surface-dashboard-hover);
+  padding: 0.15rem 0.5rem;
+  border-radius: 4px;
+  border: 1px solid var(--color-border-dashboard-hover);
 }
 
 .dashboard-loading {

@@ -4,6 +4,7 @@ import { REPORT_REASONS } from '../../constants/reviews';
 interface ReportReviewModalProps {
   reason: string;
   isSubmitting: boolean;
+  error?: string | null;
   onReasonChange: (reason: string) => void;
   onCancel: () => void;
   onSubmit: () => void;
@@ -12,6 +13,7 @@ interface ReportReviewModalProps {
 export default function ReportReviewModal({
   reason,
   isSubmitting,
+  error = null,
   onReasonChange,
   onCancel,
   onSubmit,
@@ -32,6 +34,7 @@ export default function ReportReviewModal({
         value={reason}
         onChange={(e) => onReasonChange(e.target.value)}
         className="report-reason-select"
+        aria-describedby={error ? 'report-modal-error' : undefined}
       >
         <option value="" disabled>
           Select a reason...
@@ -42,6 +45,12 @@ export default function ReportReviewModal({
           </option>
         ))}
       </select>
+
+      {error && (
+        <p id="report-modal-error" className="modal-error" role="alert">
+          {error}
+        </p>
+      )}
 
       <div className="modal-actions">
         <button
@@ -58,7 +67,7 @@ export default function ReportReviewModal({
           disabled={!reason || isSubmitting}
           onClick={onSubmit}
         >
-          {isSubmitting ? 'Submitting...' : 'Submit Report'}
+          {isSubmitting ? 'Submitting...' : error ? 'Try Again' : 'Submit Report'}
         </button>
       </div>
     </Modal>

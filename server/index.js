@@ -6,32 +6,37 @@ const { clerkMiddleware } = require('@clerk/express');
 
 const clerkWebhookRoute = require('./routes/clerkWebhook');
 const characterRoutes = require('./routes/characterRoutes');
-const reviewRoute = require('./routes/reviewRoutes');
+const reviewRoutes = require('./routes/reviewRoutes');
 const playerRoutes = require('./routes/playerRoutes');
 const reportRoutes = require('./routes/reportRoutes');
 const modRoutes = require('./routes/modRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 const { requireRole } = require('./middleware/auth');
-const { apiLimiter } = require('./middleware/rateLimits');
+const { apiLimiter, getRateLimitStoreMode } = require('./middleware/rateLimits');
 const { startProxyKeepAlive } = require('./services/proxy');
 const { flushStats, startStatsFlusher } = require('./services/searchCache');
 const { startCharacterPruner } = require('./services/characters');
+const { logger, requestLogger } = require('./utils/logger');
 
 function parseTrustProxy(raw) {
-    if (raw === undefined || raw === '') return 1;
+    if (raw === undefined) return 1;
     const trimmed = String(raw).trim();
+    if (trimmed === '') return 1;
     if (/^\d+$/.test(trimmed)) return Number(trimmed);
-    if (trimmed === 'true') return true;
-    if (trimmed === 'false') return false;
+    const lower = trimmed.toLowerCase();
+    if (lower === 'true') return true;
+    if (lower === 'false') return false;
     return trimmed;
 }
 
 const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', parseTrustProxy(process.env.TRUST_PROXY));
+const resolvedTrustProxy = parseTrustProxy(process.env.TRUST_PROXY);
+app.set('trust proxy', resolvedTrustProxy);
 
 const mongoURI = process.env.MONGO_URI;
 const PORT = process.env.PORT || 5001;
+const SHUTDOWN_FORCE_EXIT_MS = 15 * 1000;
 
 // Basic defensive HTTP headers on all API responses
 app.use((req, res, next) => {
@@ -45,12 +50,16 @@ app.use((req, res, next) => {
     next();
 });
 
+app.use(requestLogger);
+
 // Only the front-end origin may call this API from a browser
-app.use(cors({
-    origin: [process.env.ENVIRONMENT].filter(Boolean),
-    credentials: true,
-    allowedHeaders: ['Content-Type', 'Authorization']
-}));
+app.use(
+    cors({
+        origin: [process.env.ENVIRONMENT].filter(Boolean),
+        credentials: true,
+        allowedHeaders: ['Content-Type', 'Authorization']
+    })
+);
 
 app.get('/health', (req, res) => {
     res.status(200).send('OK');
@@ -58,70 +67,132 @@ app.get('/health', (req, res) => {
 
 // Webhook must be mounted before express.json() so svix can verify the raw request body
 app.use('/api/webhooks/clerk', clerkWebhookRoute);
+
+// Rate-limit flooded IPs before JSON parsing and JWT verification
+app.use('/api', apiLimiter);
 app.use(express.json({ limit: '32kb' }));
 app.use(clerkMiddleware());
-app.use('/api', apiLimiter);
 
 app.use('/api/characters', characterRoutes);
 app.use('/api/players', playerRoutes);
-app.use('/api/reviews', reviewRoute);
+app.use('/api/reviews', reviewRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/mod', requireRole('mod', 'admin'), modRoutes);
 app.use('/api/admin', requireRole('admin'), adminRoutes);
 
-// Centralized Express 5 error handler (handles malformed JSON and unexpected async rejections)
-// eslint-disable-next-line no-unused-vars
+// Centralized Express 5 error handler (handles malformed JSON, exposed errors, and unexpected rejections)
 app.use((err, req, res, next) => {
+    if (res.headersSent) {
+        return next(err);
+    }
     if (err?.type === 'entity.parse.failed') {
         return res.status(400).json({ error: 'Invalid JSON request body.' });
     }
     if (err?.type === 'entity.too.large') {
         return res.status(413).json({ error: 'Request payload is too large.' });
     }
-    if (err?.expose) {
-        return res.status(err.status || 500).json({ error: err.message });
+    if (err?.expose && Number.isInteger(err.status) && err.status >= 400 && err.status < 600) {
+        return res.status(err.status).json({ error: err.message });
     }
-    console.error('Unhandled server error:', err?.message || err);
-    res.status(err?.status || 500).json({ error: 'Internal server error.' });
+    logger.error('unhandled_server_error', {
+        requestId: req.id,
+        method: req.method,
+        path: req.path,
+        error: err?.message || String(err)
+    });
+    res.status(500).json({ error: 'Internal server error.' });
 });
 
-function validateEnv() {
-    const missingRequired = ['MONGO_URI', 'SALT', 'CLERK_SECRET_KEY'].filter(k => !process.env[k]);
+function validateEnv(env = process.env) {
+    const isProd = env.NODE_ENV === 'production';
+    const required = isProd
+        ? [
+              'MONGO_URI',
+              'SALT',
+              'CLERK_SECRET_KEY',
+              'ENVIRONMENT',
+              'EXTERNAL_API_PROXY',
+              'EXTERNAL_API_KEY',
+              'CLERK_WEBHOOK_SECRET'
+          ]
+        : ['MONGO_URI', 'SALT', 'CLERK_SECRET_KEY'];
+
+    const missingRequired = required.filter((k) => !env[k]);
     if (missingRequired.length > 0) {
         console.error(`Missing required environment variables: ${missingRequired.join(', ')}`);
         process.exit(1);
     }
-    const missingRecommended = ['ENVIRONMENT', 'EXTERNAL_API_PROXY', 'CLERK_WEBHOOK_SECRET', 'EXTERNAL_API_KEY']
-        .filter(k => !process.env[k]);
-    if (missingRecommended.length > 0) {
-        console.warn(`Optional/recommended environment variables not set: ${missingRecommended.join(', ')}`);
+
+    if (!isProd) {
+        const missingRecommended = [
+            'ENVIRONMENT',
+            'EXTERNAL_API_PROXY',
+            'CLERK_WEBHOOK_SECRET',
+            'EXTERNAL_API_KEY'
+        ].filter((k) => !env[k]);
+        if (missingRecommended.length > 0) {
+            console.warn(`Optional/recommended environment variables not set: ${missingRecommended.join(', ')}`);
+        }
+    }
+
+    if (isProd && String(env.CLERK_SECRET_KEY || '').startsWith('sk_test_')) {
+        console.warn('WARNING: CLERK_SECRET_KEY is a test key (sk_test_) while NODE_ENV=production.');
+    }
+
+    const trustProxy = parseTrustProxy(env.TRUST_PROXY);
+    if (trustProxy === true) {
+        console.warn(
+            'WARNING: TRUST_PROXY=true trusts every X-Forwarded-For hop and allows IP spoofing. Set an explicit hop count (e.g. TRUST_PROXY=1) instead.'
+        );
+    } else if (isProd && (env.TRUST_PROXY === undefined || String(env.TRUST_PROXY).trim() === '')) {
+        console.warn(
+            'TRUST_PROXY is unset in production; defaulting to 1 hop. Set TRUST_PROXY explicitly to match your reverse proxy.'
+        );
     }
 }
 
 async function start() {
     validateEnv();
+    logger.info('server_config', {
+        trustProxy: resolvedTrustProxy,
+        rateLimitStore: getRateLimitStoreMode()
+    });
 
     try {
-        await mongoose.connect(mongoURI);
-        console.log('Connected to MongoDB');
+        await mongoose.connect(mongoURI, {
+            // Avoid building indexes during live production traffic; run `npm run db:sync-indexes` on deploy
+            autoIndex: process.env.NODE_ENV !== 'production'
+        });
+        logger.info('mongodb_connected');
     } catch (err) {
-        console.error('MongoDB connection error:', err.message);
+        logger.error('mongodb_connect_failed', { error: err.message });
         process.exit(1);
     }
 
-    const server = app.listen(PORT, () => console.log(`Server is running on http://localhost:${PORT}`));
+    const server = app.listen(PORT, () => logger.info('server_listening', { port: PORT }));
     const keepAliveTimer = startProxyKeepAlive();
     const statsTimer = startStatsFlusher();
-    const pruneTimer = startCharacterPruner();
+    const stopPruner = startCharacterPruner();
 
-    const shutdown = async (signal) => {
+    let shuttingDown = false;
+    const shutdown = (signal) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
         console.log(`Received ${signal}, shutting down...`);
         clearInterval(keepAliveTimer);
         clearInterval(statsTimer);
-        clearInterval(pruneTimer);
-        await flushStats();
+        stopPruner();
+
+        const forceExit = setTimeout(() => {
+            console.error('Forced exit after shutdown timeout');
+            process.exit(1);
+        }, SHUTDOWN_FORCE_EXIT_MS);
+        if (typeof forceExit.unref === 'function') forceExit.unref();
+
         server.close(async () => {
+            await flushStats();
             await mongoose.disconnect().catch(() => {});
+            clearTimeout(forceExit);
             process.exit(0);
         });
     };
@@ -134,4 +205,4 @@ if (require.main === module) {
     start();
 }
 
-module.exports = { app, parseTrustProxy, start };
+module.exports = { app, parseTrustProxy, validateEnv };

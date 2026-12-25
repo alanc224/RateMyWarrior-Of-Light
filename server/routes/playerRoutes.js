@@ -2,8 +2,8 @@ const express = require('express');
 const Character = require('../models/players');
 const Review = require('../models/reviews');
 const { requireSignedIn } = require('../middleware/auth');
-const { syncLimiter, suggestLimiter, bulkRatingsLimiter } = require('../middleware/rateLimits');
-const { isValidCharacterId, MAX_BULK_IDS } = require('../utils/validation');
+const { syncLimiter, suggestLimiter, bulkRatingsLimiter, characterLookupLimiter } = require('../middleware/rateLimits');
+const { isValidCharacterId, normalizeValidWorld, MAX_BULK_IDS } = require('../utils/validation');
 const { ensureCharacter } = require('../services/characters');
 
 const router = express.Router();
@@ -11,30 +11,59 @@ const router = express.Router();
 const MAX_SUGGEST_QUERY_LENGTH = 40;
 const MAX_WORLD_LENGTH = 30;
 const SUGGEST_LIMIT = 8;
-const SUGGEST_CANDIDATE_LIMIT = 100;
+const SUGGEST_CANDIDATE_LIMIT = 200;
 
 const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+// Uses B-tree indexed lowercase prefix fields (`firstLower`, `lastLower`, `serverLower`) for O(log N) lookups
+function buildIndexedSuggestionQuery(rawQuery, rawWorld) {
+    const cleaned = rawQuery.replace(/"/g, ' ').trim();
+    if (cleaned.length < 2) return null;
+
+    const parts = cleaned
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((p) => p.toLowerCase());
+    if (parts.length === 0 || parts.length > 2) return null;
+
+    const filter =
+        parts.length === 1
+            ? { firstLower: new RegExp(`^${escapeRegex(parts[0])}`) }
+            : { firstLower: parts[0], lastLower: new RegExp(`^${escapeRegex(parts[1])}`) };
+
+    if (rawWorld && !rawWorld.toLowerCase().startsWith('_dc_')) {
+        filter.serverLower = rawWorld.trim().toLowerCase();
+    }
+    return { filter, parts };
+}
+
 function buildSuggestionQuery(rawQuery, rawWorld) {
-    const parts = rawQuery.replace(/"/g, ' ').trim().split(/\s+/).filter(Boolean);
+    const cleaned = rawQuery.replace(/"/g, ' ').trim();
+    if (cleaned.length < 2) return null;
+
+    const parts = cleaned.split(/\s+/).filter(Boolean);
     if (parts.length === 0 || parts.length > 2) return null;
 
     // Match the same positional name rules as the Lodestone scraper:
     //   1 word:  first name contains term
     //   2 words: exact first name + last name contains second term
-    const nameRegex = parts.length === 1
-        ? new RegExp(`^\\S*${escapeRegex(parts[0])}`, 'i')
-        : new RegExp(`^${escapeRegex(parts[0])}\\s+\\S*${escapeRegex(parts[1])}`, 'i');
+    const nameRegex =
+        parts.length === 1
+            ? new RegExp(`^\\S*${escapeRegex(parts[0])}`, 'i')
+            : new RegExp(`^${escapeRegex(parts[0])}\\s+\\S*${escapeRegex(parts[1])}`, 'i');
 
     const filter = { name: nameRegex };
     if (rawWorld) {
         filter.server = new RegExp(`^${escapeRegex(rawWorld)}(?:\\s|$)`, 'i');
     }
-    return { filter, parts: parts.map(p => p.toLowerCase()) };
+    return { filter, parts: parts.map((p) => p.toLowerCase()) };
 }
 
 function rankSuggestion(name, queryParts) {
-    const nameParts = String(name || '').toLowerCase().trim().split(/\s+/);
+    const nameParts = String(name || '')
+        .toLowerCase()
+        .trim()
+        .split(/\s+/);
     if (!nameParts.length || !queryParts.length) return 3;
     const firstExact = nameParts[0] === queryParts[0];
     const firstPrefix = nameParts[0].startsWith(queryParts[0]);
@@ -72,27 +101,10 @@ function sortSuggestions(candidates, queryParts, ratingsById = new Map()) {
     });
 }
 
-// Fast DB-only autocomplete suggestions from already-stored characters (zero Lodestone scraper calls)
-router.get('/suggest', suggestLimiter, async (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    const world = typeof req.query.world === 'string' ? req.query.world.trim() : '';
-
-    if (q.length < 2 || q.length > MAX_SUGGEST_QUERY_LENGTH || world.length > MAX_WORLD_LENGTH) {
-        return res.json([]);
-    }
-
-    const built = buildSuggestionQuery(q, world);
-    if (!built) return res.json([]);
-
-    const candidates = await Character.find(built.filter, '_id name server portrait')
-        .limit(SUGGEST_CANDIDATE_LIMIT)
-        .lean();
-
-    if (candidates.length === 0) return res.json([]);
-
-    const candidateIds = candidates.map(c => c._id);
-    const ratingDocs = await Review.aggregate([
-        { $match: { character_id: { $in: candidateIds } } },
+async function aggregateRatingsByIds(characterIds) {
+    if (!characterIds.length) return [];
+    return Review.aggregate([
+        { $match: { character_id: { $in: characterIds } } },
         {
             $group: {
                 _id: '$character_id',
@@ -102,17 +114,52 @@ router.get('/suggest', suggestLimiter, async (req, res) => {
         },
         {
             $project: {
-                _id: 1,
+                _id: 0,
+                characterId: '$_id',
                 rating: { $round: ['$rating', 1] },
                 reviewCount: 1
             }
         }
     ]);
-    const ratingsById = new Map(ratingDocs.map(r => [r._id, r]));
-    const sorted = sortSuggestions(candidates, built.parts, ratingsById);
+}
+
+// Fast DB-only autocomplete suggestions from already-stored characters (zero Lodestone scraper calls)
+router.get('/suggest', suggestLimiter, async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const world = typeof req.query.world === 'string' ? req.query.world.trim() : '';
+
+    if (q.length < 2 || q.length > MAX_SUGGEST_QUERY_LENGTH || world.length > MAX_WORLD_LENGTH) {
+        return res.json([]);
+    }
+    const cleanWorld = normalizeValidWorld(world);
+    if (cleanWorld === null) return res.json([]);
+
+    const indexed = buildIndexedSuggestionQuery(q, cleanWorld);
+    const fallback = buildSuggestionQuery(q, cleanWorld);
+    if (!indexed || !fallback) return res.json([]);
+
+    let candidates = await Character.find(indexed.filter, '_id name server portrait')
+        .sort({ firstLower: 1, lastLower: 1 })
+        .limit(SUGGEST_CANDIDATE_LIMIT)
+        .lean();
+
+    // Fall back to legacy regex scan only when the indexed query found nothing
+    // (covers unbackfilled legacy docs or substring matches before `npm run migrate:character-index`)
+    if (candidates.length === 0) {
+        candidates = await Character.find(fallback.filter, '_id name server portrait')
+            .sort({ name: 1 })
+            .limit(SUGGEST_CANDIDATE_LIMIT)
+            .lean();
+    }
+
+    if (candidates.length === 0) return res.json([]);
+
+    const ratingDocs = await aggregateRatingsByIds(candidates.map((c) => c._id));
+    const ratingsById = new Map(ratingDocs.map((r) => [r.characterId, r]));
+    const sorted = sortSuggestions(candidates, indexed.parts, ratingsById);
 
     res.json(
-        sorted.slice(0, SUGGEST_LIMIT).map(c => {
+        sorted.slice(0, SUGGEST_LIMIT).map((c) => {
             const stats = ratingsById.get(c._id);
             return {
                 id: c._id,
@@ -140,29 +187,13 @@ router.post('/ratings/bulk', bulkRatingsLimiter, async (req, res) => {
     }
     if (ids.length === 0) return res.json([]);
 
-    const ratings = await Review.aggregate([
-        { $match: { character_id: { $in: ids.map(id => String(id).trim()) } } },
-        {
-            $group: {
-                _id: '$character_id',
-                rating: { $avg: '$rating' },
-                reviewCount: { $sum: 1 }
-            }
-        },
-        {
-            $project: {
-                _id: 0,
-                characterId: '$_id',
-                rating: { $round: ['$rating', 1] },
-                reviewCount: 1
-            }
-        }
-    ]);
+    const uniqueIds = [...new Set(ids.map((id) => String(id).trim()))];
+    const ratings = await aggregateRatingsByIds(uniqueIds);
     res.json(ratings);
 });
 
 // Stores a character for a signed-in user. Details are fetched from the Lodestone, never trusted from the client.
-router.post('/sync', requireSignedIn, syncLimiter, async (req, res) => {
+router.post('/sync', syncLimiter, requireSignedIn, async (req, res) => {
     const { id } = req.body || {};
     if (!isValidCharacterId(id)) {
         return res.status(400).json({ error: 'Invalid character ID.' });
@@ -172,9 +203,10 @@ router.post('/sync', requireSignedIn, syncLimiter, async (req, res) => {
     res.json(character);
 });
 
-// Looks up an already-stored character by ID, refreshing it via Lodestone -> MongoDB upsert when stale (>24h).
+// Looks up an already-stored character by ID. Stale (>24h) characters are returned immediately and
+// refreshed from the Lodestone in the background (with failure backoff).
 // Unknown IDs return 404 without scraping so anonymous callers cannot enumerate Lodestone IDs.
-router.get('/:id', async (req, res) => {
+router.get('/:id', characterLookupLimiter, async (req, res) => {
     const { id } = req.params;
     if (!isValidCharacterId(id)) {
         return res.status(400).json({ error: 'Invalid character ID.' });
@@ -185,12 +217,12 @@ router.get('/:id', async (req, res) => {
     if (!existing) {
         return res.status(404).json({ error: 'Character not found.' });
     }
-    const character = await ensureCharacter(cleanId, existing);
+    const character = await ensureCharacter(cleanId, existing, { background: true });
     res.json(character);
 });
 
+router.buildIndexedSuggestionQuery = buildIndexedSuggestionQuery;
 router.buildSuggestionQuery = buildSuggestionQuery;
-router.rankSuggestion = rankSuggestion;
 router.sortSuggestions = sortSuggestions;
 
 module.exports = router;

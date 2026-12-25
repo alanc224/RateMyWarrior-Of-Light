@@ -1,5 +1,6 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useEffect } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
 import type { PlayerInfo } from '../../types/player';
 import ResultCard from '../../components/ResultCard';
 import Pagination from '../../components/Pagination/Pagination';
@@ -7,162 +8,131 @@ import { searchCharacters, fetchBulkRatings } from '../../services/api';
 import type { CharacterRating } from '../../services/api';
 import { isAbortError } from '../../services/http';
 import { sortPlayersByRating } from '../../utils/character';
+import { clampPage, parsePageParam } from '../../utils/pagination';
+import { logger } from '../../utils/logger';
+import { useDocumentTitle } from '../../hooks/useDocumentTitle';
+import { queryKeys } from '../../queryClient';
 import './ResultsPage.css';
 
 const LEGACY_RESULTS_PER_PAGE = 10;
 
-interface CachedPage {
+interface SearchPageData {
   results: PlayerInfo[];
   totalPages: number;
   paginated: boolean;
 }
 
 function ResultsPage() {
-  const { world, query } = useParams<{
+  const { world = '', query = '' } = useParams<{
     world?: string;
     query?: string;
   }>();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const searchKey = `${world || ''}|${query || ''}`;
-  const [results, setResults] = useState<PlayerInfo[]>([]);
-  const [pageState, setPageState] = useState({ key: searchKey, page: 1 });
-  const currentPage = pageState.key === searchKey ? pageState.page : 1;
-  const [serverTotalPages, setServerTotalPages] = useState(1);
-  const [isServerPaginated, setIsServerPaginated] = useState(true);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const pageCacheRef = useRef<Map<string, CachedPage>>(new Map());
-  const navigate = useNavigate();
+  const rawPageParam = searchParams.get('page');
+  const requestedPage = parsePageParam(rawPageParam);
 
-  // Clear cached pages whenever search terms change
-  useEffect(() => {
-    pageCacheRef.current.clear();
-  }, [searchKey]);
+  useDocumentTitle(query ? `Search results for "${query}"` : 'Search results');
 
-  useEffect(() => {
-    const controller = new AbortController();
-    const requestPage = isServerPaginated ? currentPage : 1;
-    const cacheKey = `${searchKey}|${requestPage}`;
-
-    async function fetchData() {
-      if (!query) {
-        setLoading(false);
-        return;
-      }
-
-      const cached = pageCacheRef.current.get(cacheKey);
-      if (cached) {
-        setResults(cached.results);
-        setServerTotalPages(cached.totalPages);
-        setIsServerPaginated(cached.paginated);
-        setError(null);
-        setLoading(false);
-        return;
-      }
-
-      setLoading(true);
-      setError(null);
-
-      try {
-        const searchResp = await searchCharacters(
-          query,
-          world || '',
-          requestPage,
-          controller.signal
-        );
-        if (controller.signal.aborted) return;
-
-        if (searchResp.results.length === 0) {
-          const emptyPage: CachedPage = {
-            results: [],
-            totalPages: searchResp.totalPages,
-            paginated: searchResp.paginated,
-          };
-          pageCacheRef.current.set(cacheKey, emptyPage);
-          setResults([]);
-          setServerTotalPages(searchResp.totalPages);
-          setIsServerPaginated(searchResp.paginated);
-          return;
-        }
-
-        let ratingsData: CharacterRating[] = [];
-        try {
-          ratingsData = await fetchBulkRatings(
-            searchResp.results.map((d) => d.id),
-            controller.signal
-          );
-        } catch (ratingsError) {
-          if (isAbortError(ratingsError) || controller.signal.aborted) return;
-          console.warn('Ratings lookup failed. Showing results without ratings.', ratingsError);
-        }
-        if (controller.signal.aborted) return;
-
-        const ratingsById = new Map(ratingsData.map((r) => [String(r.characterId), r]));
-        const enriched = sortPlayersByRating(
-          searchResp.results.map((char) => {
-            const ratingInfo = ratingsById.get(char.id);
-            return {
-              ...char,
-              rating: ratingInfo?.rating || 0,
-              reviewCount: ratingInfo?.reviewCount || 0,
-            };
-          })
-        );
-
-        pageCacheRef.current.set(cacheKey, {
-          results: enriched,
+  const searchQuery = useQuery<SearchPageData>({
+    queryKey: queryKeys.search(world, query, requestedPage),
+    enabled: Boolean(query.trim()),
+    staleTime: 2 * 60 * 1000,
+    queryFn: async ({ signal }) => {
+      const searchResp = await searchCharacters(query, world, requestedPage, signal);
+      if (searchResp.results.length === 0) {
+        return {
+          results: [],
           totalPages: searchResp.totalPages,
           paginated: searchResp.paginated,
-        });
-        setResults(enriched);
-        setServerTotalPages(searchResp.totalPages);
-        setIsServerPaginated(searchResp.paginated);
-      } catch (err) {
-        if (isAbortError(err) || controller.signal.aborted) return;
-        console.error('Error fetching characters:', err);
-        setError(
-          err instanceof Error ? err.message : 'Failed to load characters. Please try again.'
-        );
-      } finally {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-        }
+        };
       }
-    }
 
-    fetchData();
-    return () => {
-      controller.abort();
-    };
-  }, [world, query, searchKey, currentPage, isServerPaginated]);
+      let ratingsData: CharacterRating[] = [];
+      try {
+        ratingsData = await fetchBulkRatings(
+          searchResp.results.map((d) => d.id),
+          signal
+        );
+      } catch (ratingsError) {
+        if (isAbortError(ratingsError) || signal.aborted) throw ratingsError;
+        logger.warn('Ratings lookup failed. Showing results without ratings.', ratingsError);
+      }
 
-  const handleCardClick = useCallback(
-    (player: PlayerInfo) => {
-      navigate(`/detailpage/${encodeURIComponent(player.id)}`, { state: player });
+      const ratingsById = new Map(ratingsData.map((r) => [r.characterId, r]));
+      const enriched = sortPlayersByRating(
+        searchResp.results.map((char) => {
+          const ratingInfo = ratingsById.get(char.id);
+          return {
+            ...char,
+            rating: ratingInfo?.rating || 0,
+            reviewCount: ratingInfo?.reviewCount || 0,
+          };
+        })
+      );
+
+      return {
+        results: enriched,
+        totalPages: searchResp.totalPages,
+        paginated: searchResp.paginated,
+      };
     },
-    [navigate]
-  );
+  });
 
-  function goToPage(page: number) {
-    setPageState({ key: searchKey, page });
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' });
-  }
+  const loading = Boolean(query.trim()) && searchQuery.isPending;
+  const error = searchQuery.isError
+    ? searchQuery.error instanceof Error
+      ? searchQuery.error.message
+      : 'Failed to load characters. Please try again.'
+    : null;
+
+  const results = searchQuery.data?.results ?? [];
+  const isServerPaginated = searchQuery.data?.paginated ?? true;
+  const serverTotalPages = searchQuery.data?.totalPages ?? 1;
 
   // Server pagination returns up to 50 results per Lodestone page; legacy proxies return all results at once
   const totalPages = isServerPaginated
     ? serverTotalPages
     : Math.max(1, Math.ceil(results.length / LEGACY_RESULTS_PER_PAGE));
+  const hasLoadedTotals = searchQuery.isSuccess;
+  const currentPage = hasLoadedTotals ? clampPage(requestedPage, totalPages) : requestedPage;
+
+  // Keep the URL canonical: drop invalid/out-of-range page params (and clamp to totalPages once known)
+  useEffect(() => {
+    const canonical = currentPage <= 1 ? null : String(currentPage);
+    if (rawPageParam === canonical) return;
+    if (!hasLoadedTotals && rawPageParam === String(requestedPage)) return;
+    const nextParams = new URLSearchParams(searchParams);
+    if (canonical === null) nextParams.delete('page');
+    else nextParams.set('page', canonical);
+    setSearchParams(nextParams, { replace: true });
+  }, [currentPage, requestedPage, rawPageParam, hasLoadedTotals, searchParams, setSearchParams]);
+
+  function goToPage(page: number) {
+    const nextParams = new URLSearchParams(searchParams);
+    const target = clampPage(page, totalPages);
+    if (target <= 1) {
+      nextParams.delete('page');
+    } else {
+      nextParams.set('page', String(target));
+    }
+    setSearchParams(nextParams);
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' });
+  }
+
   const startIndex = (currentPage - 1) * LEGACY_RESULTS_PER_PAGE;
   const endIndex = startIndex + LEGACY_RESULTS_PER_PAGE;
   const displayedResults = isServerPaginated ? results : results.slice(startIndex, endIndex);
 
   if (loading) {
     return (
-      <div className="results-page__loading" role="status">
-        <div className="results-page__spinner"></div>
-        <p className="results-page__loading-message">Loading</p>
-      </div>
+      <main className="results-page__loading">
+        <div className="results-page__spinner" aria-hidden="true"></div>
+        <p className="results-page__loading-message" role="status" aria-live="polite">
+          Loading search results…
+        </p>
+      </main>
     );
   }
 
@@ -201,7 +171,12 @@ function ResultsPage() {
         {error && (
           <div className="results-page__error" role="alert">
             <p>{error}</p>
-            <button type="button" onClick={() => window.location.reload()}>
+            <button
+              type="button"
+              onClick={() => {
+                void searchQuery.refetch();
+              }}
+            >
               Retry
             </button>
           </div>
@@ -210,7 +185,7 @@ function ResultsPage() {
         {!error && displayedResults.length > 0 && (
           <div className="results-page__grid">
             {displayedResults.map((player) => (
-              <ResultCard key={player.id} player={player} onClick={handleCardClick} />
+              <ResultCard key={player.id} player={player} />
             ))}
           </div>
         )}

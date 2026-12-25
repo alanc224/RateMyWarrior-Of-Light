@@ -1,108 +1,239 @@
 package http
 
 import (
+	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
-	"github.com/gorilla/mux"
-	log "github.com/sirupsen/logrus"
-	httpSwagger "github.com/swaggo/http-swagger"
 	"roob.re/ffxivapi"
 	"roob.re/ffxivapi/lodestone"
 )
 
+const (
+	maxNameLength        = 40 // runes
+	maxWorldLength       = 30 // runes
+	maxCharacterIDDigits = 12
+
+	// defaultRequestTimeout bounds a whole request (all Lodestone fetches, retries and throttle waits)
+	// so it finishes before the Express caller's 30s abort.
+	defaultRequestTimeout = 25 * time.Second
+	defaultRetryAfter     = 5 * time.Second
+)
+
+// CooldownReporter reports until when outgoing Lodestone requests are paused after an upstream 429/503.
+// *lodestone.ThrottledRoundTripper implements it.
+type CooldownReporter interface {
+	CoolingDownUntil() time.Time
+}
+
 type Api struct {
-	*mux.Router
-	xivapi      *ffxivapi.FFXIVAPI
-	apiKey      string
-	docsEnabled bool
+	handler        http.Handler
+	xivapi         *ffxivapi.FFXIVAPI
+	apiKeyDigest   *[sha256.Size]byte
+	cooldown       CooldownReporter
+	requestTimeout time.Duration
 }
 
 func NewWithApi(api *ffxivapi.FFXIVAPI) *Api {
-	h := &Api{
-		Router: mux.NewRouter(),
-		xivapi: api,
-	}
+	h := &Api{xivapi: api, requestTimeout: defaultRequestTimeout}
 
-	h.Use(logRequest)
-	h.Use(h.requireAPIKey)
+	mux := http.NewServeMux()
+	// Unauthenticated health check, used for keep-alive pings and status checks.
+	// GET patterns also match HEAD requests.
+	mux.HandleFunc("GET /{$}", h.health)
+	mux.HandleFunc("GET /character/search", h.search)
+	mux.HandleFunc("GET /character/{id}", h.character)
 
-	// Unauthenticated health check, used for keep-alive pings and status checks
-	h.HandleFunc("/", func(rw http.ResponseWriter, r *http.Request) {
-		rw.WriteHeader(http.StatusOK)
-		_, _ = rw.Write([]byte("OK"))
-	}).Methods(http.MethodGet, http.MethodHead)
-	h.HandleFunc("/character/search", h.search).Methods(http.MethodGet)
-	h.HandleFunc("/character/{id}", h.character).Methods(http.MethodGet)
-
+	// Top-level middleware wraps every request including 404/405 responses
+	h.handler = h.middleware(mux)
 	return h
+}
+
+func (h *Api) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	h.handler.ServeHTTP(rw, r)
 }
 
 // SetAPIKey requires every request except the health check to send this key in the X-Api-Key header.
 // An empty key disables the check.
 func (h *Api) SetAPIKey(key string) {
-	h.apiKey = key
+	if key == "" {
+		h.apiKeyDigest = nil
+		return
+	}
+	digest := sha256.Sum256([]byte(key))
+	h.apiKeyDigest = &digest
 }
 
-// EnableDocs serves the Swagger spec and UI under /doc
-func (h *Api) EnableDocs() {
-	h.docsEnabled = true
-	h.HandleFunc("/swagger.yaml", func(w http.ResponseWriter, r *http.Request) {
-		// Relative path to swagger.yaml from the working directory
-		http.ServeFile(w, r, "http/swagger.yaml")
-	}).Methods(http.MethodGet)
-	h.PathPrefix("/doc").Handler(httpSwagger.Handler(httpSwagger.URL("/swagger.yaml"))).Methods(http.MethodGet)
+// SetCooldownReporter makes the health check report an upstream rate-limit cooldown.
+func (h *Api) SetCooldownReporter(c CooldownReporter) {
+	h.cooldown = c
 }
 
-func (h *Api) isPublicPath(path string) bool {
-	if path == "/" {
+// SetRequestTimeout overrides the per-request time budget (default 25s).
+func (h *Api) SetRequestTimeout(d time.Duration) {
+	if d > 0 {
+		h.requestTimeout = d
+	}
+}
+
+// statusWriter records the status code written by a handler for request logging.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *statusWriter) written() bool {
+	return w.status != 0
+}
+
+func (h *Api) authorized(r *http.Request) bool {
+	if h.apiKeyDigest == nil || (r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead)) {
 		return true
 	}
-	if h.docsEnabled && (path == "/swagger.yaml" || strings.HasPrefix(path, "/doc")) {
-		return true
-	}
-	return false
+	// Comparing fixed-size digests avoids leaking the key length through timing
+	provided := sha256.Sum256([]byte(r.Header.Get("X-Api-Key")))
+	return subtle.ConstantTimeCompare(provided[:], h.apiKeyDigest[:]) == 1
 }
 
-func (h *Api) requireAPIKey(next http.Handler) http.Handler {
+// middleware enforces the API key and logs every request with its status and latency.
+// Unauthenticated requests are only logged at debug level.
+func (h *Api) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		if h.apiKey == "" || h.isPublicPath(r.URL.Path) {
-			next.ServeHTTP(rw, r)
-			return
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: rw}
+
+		authed := h.authorized(r)
+		if authed {
+			next.ServeHTTP(sw, r)
+		} else {
+			sw.WriteHeader(http.StatusUnauthorized)
 		}
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Api-Key")), []byte(h.apiKey)) != 1 {
-			rw.WriteHeader(http.StatusUnauthorized)
-			return
+
+		status := sw.status
+		if status == 0 {
+			status = http.StatusOK
 		}
-		next.ServeHTTP(rw, r)
+		latency := time.Since(start).Round(time.Millisecond).String()
+		if authed {
+			slog.Info("http request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", status,
+				"latency", latency,
+			)
+		} else {
+			slog.Debug("unauthenticated request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", status,
+				"latency", latency,
+			)
+		}
 	})
 }
 
-// upstreamError logs the real error and returns a generic message to the caller
-func upstreamError(rw http.ResponseWriter, err error) {
-	log.Errorf("lodestone request failed: %v", err)
+func retryAfterSeconds(d time.Duration) string {
+	secs := int(math.Ceil(d.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	return strconv.Itoa(secs)
+}
 
-	var herr lodestone.HTTPError
-	if errors.As(err, &herr) && herr == http.StatusTooManyRequests {
-		http.Error(rw, "lodestone rate limit reached", http.StatusTooManyRequests)
+func (h *Api) health(rw http.ResponseWriter, r *http.Request) {
+	rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if h.cooldown != nil {
+		if remaining := time.Until(h.cooldown.CoolingDownUntil()); remaining > 0 {
+			rw.Header().Set("Retry-After", retryAfterSeconds(remaining))
+			rw.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = rw.Write([]byte("RATE LIMITED"))
+			return
+		}
+	}
+	_, _ = rw.Write([]byte("OK"))
+}
+
+// upstreamError logs genuine upstream failures and returns an appropriate status code to the caller.
+func upstreamError(rw http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
+		// The client went away (or the server is shutting down); don't report a misleading 200
+		slog.Debug("request cancelled", "method", r.Method, "path", r.URL.Path, "error", err)
+		if sw, ok := rw.(*statusWriter); !ok || !sw.written() {
+			rw.WriteHeader(http.StatusServiceUnavailable)
+		}
 		return
 	}
-	http.Error(rw, "upstream lodestone error", http.StatusBadGateway)
-}
 
-func writeJSON(rw http.ResponseWriter, v interface{}) {
-	rw.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(rw).Encode(v); err != nil {
-		log.Errorf("encoding response: %v", err)
+	var herr lodestone.HTTPError
+	var serr *lodestone.SaturatedError
+	switch {
+	case errors.Is(err, ffxivapi.ErrInvalidQuery):
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+	case errors.As(err, &herr) && herr == http.StatusTooManyRequests:
+		slog.Warn("lodestone rate limited", "error", err)
+		http.Error(rw, "lodestone rate limit reached", http.StatusTooManyRequests)
+	case errors.Is(err, lodestone.ErrThrottleSaturated):
+		slog.Warn("lodestone throttle saturated", "error", err)
+		retryAfter := defaultRetryAfter
+		if errors.As(err, &serr) && serr.RetryAfter > 0 {
+			retryAfter = serr.RetryAfter
+		}
+		rw.Header().Set("Retry-After", retryAfterSeconds(retryAfter))
+		http.Error(rw, "lodestone request queue saturated", http.StatusServiceUnavailable)
+	case errors.Is(err, context.DeadlineExceeded):
+		slog.Error("lodestone request timeout", "error", err)
+		http.Error(rw, "upstream lodestone timeout", http.StatusGatewayTimeout)
+	default:
+		slog.Error("lodestone request failed", "error", err)
+		http.Error(rw, "upstream lodestone error", http.StatusBadGateway)
 	}
 }
 
-func parsePositiveCharacterID(r *http.Request) (int, bool) {
-	id, err := strconv.Atoi(mux.Vars(r)["id"])
+func writeJSON(rw http.ResponseWriter, v any) {
+	rw.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(rw).Encode(v); err != nil {
+		slog.Error("encoding response failed", "error", err)
+	}
+}
+
+// parseCharacterID accepts 1-12 ASCII digits without sign or leading zero.
+func parseCharacterID(raw string) (int, bool) {
+	if raw == "" || len(raw) > maxCharacterIDDigits || raw[0] == '0' {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	id, err := strconv.Atoi(raw)
 	if err != nil || id <= 0 {
 		return 0, false
 	}
@@ -112,8 +243,13 @@ func parsePositiveCharacterID(r *http.Request) (int, bool) {
 func (h *Api) search(rw http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	name := strings.TrimSpace(q.Get("name"))
-	world := strings.TrimSpace(q.Get("world"))
-	if name == "" {
+	rawWorld := strings.TrimSpace(q.Get("world"))
+	if name == "" || utf8.RuneCountInString(name) > maxNameLength || !ffxivapi.IsValidSearchName(name) || utf8.RuneCountInString(rawWorld) > maxWorldLength {
+		rw.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	world, ok := ffxivapi.NormalizeWorld(rawWorld)
+	if !ok {
 		rw.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -121,16 +257,19 @@ func (h *Api) search(rw http.ResponseWriter, r *http.Request) {
 	page := 1
 	if rawPage := strings.TrimSpace(q.Get("page")); rawPage != "" {
 		parsed, err := strconv.Atoi(rawPage)
-		if err != nil || parsed < 1 || parsed > ffxivapi.MaxSearchPages(world) {
+		if err != nil || parsed < 1 || parsed > ffxivapi.MaxSearchPages {
 			rw.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		page = parsed
 	}
 
-	pageResult, err := h.xivapi.SearchPageContext(r.Context(), name, world, page)
+	ctx, cancel := context.WithTimeout(r.Context(), h.requestTimeout)
+	defer cancel()
+
+	pageResult, err := h.xivapi.SearchPageContext(ctx, name, world, page)
 	if err != nil {
-		upstreamError(rw, err)
+		upstreamError(rw, r, err)
 		return
 	}
 
@@ -138,29 +277,33 @@ func (h *Api) search(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Api) character(rw http.ResponseWriter, r *http.Request) {
-	id, ok := parsePositiveCharacterID(r)
+	id, ok := parseCharacterID(r.PathValue("id"))
 	if !ok {
 		rw.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
-	character, err := h.xivapi.CharacterContext(r.Context(), id)
-	var herr lodestone.HTTPError
-	if errors.As(err, &herr) && herr == http.StatusNotFound {
+	ctx, cancel := context.WithTimeout(r.Context(), h.requestTimeout)
+	defer cancel()
+
+	var (
+		character *ffxivapi.Character
+		err       error
+	)
+	summary := strings.TrimSpace(r.URL.Query().Get("summary"))
+	if summary == "1" || strings.EqualFold(summary, "true") {
+		character, err = h.xivapi.CharacterSummaryContext(ctx, id)
+	} else {
+		character, err = h.xivapi.CharacterContext(ctx, id)
+	}
+	if errors.Is(err, ffxivapi.ErrNotFound) {
 		rw.WriteHeader(http.StatusNotFound)
 		return
 	}
 	if err != nil {
-		upstreamError(rw, err)
+		upstreamError(rw, r, err)
 		return
 	}
 
 	writeJSON(rw, character)
-}
-
-func logRequest(handler http.Handler) http.Handler {
-	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		log.Infof("%s %s", request.Method, request.URL.Path)
-		handler.ServeHTTP(writer, request)
-	})
 }

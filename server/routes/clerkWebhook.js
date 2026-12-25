@@ -4,22 +4,29 @@ const { Webhook } = require('svix');
 const { clerkClient } = require('@clerk/express');
 const UserModel = require('../models/users');
 const BlockedEmail = require('../models/blockedEmail');
-const { removeAllActivityForUser } = require('../services/reviews');
+const { removeAllActivityForUser, noteUsername, forgetUsername } = require('../services/reviews');
 const { usernameFor } = require('../services/clerk');
-const { markUserBanned, markUserUnbanned, invalidateRoleCache } = require('../middleware/auth');
+const { emailLookupCandidates } = require('../utils/email');
+const {
+    markUserBanned,
+    markUserUnbanned,
+    markUserDeleted,
+    isRecentlyDeleted,
+    isClerkNotFound
+} = require('../middleware/auth');
 
-const emailsFor = (data) => (data.email_addresses || [])
-    .map(e => e.email_address?.toLowerCase().trim())
-    .filter(Boolean);
+const emailCandidatesFor = (data) => [
+    ...new Set((data.email_addresses || []).flatMap((e) => emailLookupCandidates(e.email_address)))
+];
 
 const hasBlockedEmail = async (data) => {
-    const emails = emailsFor(data);
-    if (emails.length === 0) return false;
-    return Boolean(await BlockedEmail.exists({ email: { $in: emails } }));
+    const candidates = emailCandidatesFor(data);
+    if (candidates.length === 0) return false;
+    return Boolean(await BlockedEmail.exists({ email: { $in: candidates } }));
 };
 
 // Must be mounted before express.json() so the raw body is available for signature verification
-router.post('/', express.raw({ type: 'application/json' }), async (req, res) => {
+router.post('/', express.raw({ type: 'application/json', limit: '64kb' }), async (req, res) => {
     const WEBHOOK_SECRET = process.env.CLERK_WEBHOOK_SECRET;
     if (!WEBHOOK_SECRET) {
         return res.status(500).json({ error: 'Webhook configuration missing on server.' });
@@ -46,9 +53,13 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
         switch (evt.type) {
             case 'user.created':
                 if (await hasBlockedEmail(data)) {
-                    // Terminated accounts may not re-register; the resulting user.deleted event cleans up
+                    // Terminated accounts may not re-register; treat already-deleted 404 as idempotent
                     markUserBanned(data.id);
-                    await clerkClient.users.deleteUser(data.id);
+                    try {
+                        await clerkClient.users.deleteUser(data.id);
+                    } catch (err) {
+                        if (!isClerkNotFound(err)) throw err;
+                    }
                     return res.json({ success: true, message: 'Blocked email; account removed.' });
                 }
                 await UserModel.findOneAndUpdate(
@@ -58,10 +69,15 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
                     },
                     { upsert: true }
                 );
+                noteUsername(data.id, usernameFor(data));
                 break;
 
             case 'user.updated': {
-                const blockedEmailFound = !data.banned && await hasBlockedEmail(data);
+                // Svix may deliver events out of order; never resurrect an account that was just deleted
+                if (isRecentlyDeleted(data.id)) {
+                    break;
+                }
+                const blockedEmailFound = !data.banned && (await hasBlockedEmail(data));
                 const isBanned = Boolean(data.banned) || blockedEmailFound;
 
                 await UserModel.findOneAndUpdate(
@@ -74,11 +90,15 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
                     },
                     { upsert: true }
                 );
+                noteUsername(data.id, usernameFor(data));
                 // A blocked email added to an existing account gets the account banned
-                invalidateRoleCache(data.id);
                 if (blockedEmailFound) {
                     markUserBanned(data.id);
-                    await clerkClient.users.banUser(data.id);
+                    try {
+                        await clerkClient.users.banUser(data.id);
+                    } catch (err) {
+                        if (!isClerkNotFound(err)) throw err;
+                    }
                 } else if (data.banned) {
                     markUserBanned(data.id);
                 } else {
@@ -88,9 +108,10 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
             }
 
             case 'user.deleted':
-                markUserBanned(data.id);
+                markUserDeleted(data.id);
                 await removeAllActivityForUser(data.id);
                 await UserModel.findOneAndDelete({ clerkId: data.id });
+                forgetUsername(data.id);
                 break;
 
             default:

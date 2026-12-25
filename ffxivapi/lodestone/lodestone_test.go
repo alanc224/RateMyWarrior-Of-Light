@@ -1,0 +1,104 @@
+package lodestone
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestHTTPClient_NilHTTPClientFallsBackToDefault(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		_, _ = rw.Write([]byte("hello " + r.URL.Path))
+	}))
+	defer srv.Close()
+
+	client := &HTTPClient{Server: srv.URL}
+	body, err := client.Request("/lodestone/character/1/")
+	if err != nil {
+		t.Fatalf("request with nil HTTPClient failed: %v", err)
+	}
+	defer body.Close()
+	b, _ := io.ReadAll(body)
+	if string(b) != "hello /lodestone/character/1/" {
+		t.Fatalf("unexpected body %q", b)
+	}
+	client.Invalidate("/lodestone/character/1/") // must not panic without a caching transport
+}
+
+func TestHTTPClient_UserAgentIsConsistent(t *testing.T) {
+	var ua string
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		ua = r.Header.Get("User-Agent")
+	}))
+	defer srv.Close()
+
+	body, err := (&HTTPClient{Server: srv.URL, HTTPClient: srv.Client()}).Request("/")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	_ = body.Close()
+	if !strings.Contains(ua, "rv:140.0") || !strings.Contains(ua, "Firefox/140.0") {
+		t.Fatalf("expected matching rv and Firefox versions, got %q", ua)
+	}
+}
+
+func TestHTTPClient_InvalidateReachesCache(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		_, _ = rw.Write([]byte("page"))
+	}))
+	defer srv.Close()
+
+	cache := &CacheRoundTripper{MaxAge: time.Minute, RoundTripper: srv.Client().Transport}
+	client := &HTTPClient{Server: srv.URL + "/", HTTPClient: &http.Client{Transport: cache}}
+	const query = "/lodestone/character/?page=1&q=shin+sakura&worldname="
+
+	fetch := func() {
+		t.Helper()
+		body, err := client.Request(query)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		_, _ = io.ReadAll(body)
+		_ = body.Close()
+	}
+	fetch()
+	fetch()
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("expected cache hit, got %d upstream calls", got)
+	}
+	client.Invalidate(query)
+	fetch()
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("expected refetch after Invalidate, got %d upstream calls", got)
+	}
+}
+
+func TestRedirectPolicy(t *testing.T) {
+	server, _ := url.Parse("https://eu.finalfantasyxiv.com")
+	policy := RedirectPolicy(server)
+	mk := func(raw string) *http.Request {
+		r, _ := http.NewRequest(http.MethodGet, raw, nil)
+		return r
+	}
+
+	if err := policy(mk("https://eu.finalfantasyxiv.com/lodestone/character/1/"), []*http.Request{mk("https://eu.finalfantasyxiv.com/x")}); err != nil {
+		t.Fatalf("same-host redirect rejected: %v", err)
+	}
+	if err := policy(mk("https://evil.example/"), nil); err == nil {
+		t.Fatal("cross-host redirect allowed")
+	}
+	if err := policy(mk("http://eu.finalfantasyxiv.com/"), nil); err == nil {
+		t.Fatal("scheme-downgrade redirect allowed")
+	}
+	via := make([]*http.Request, MaxRedirects)
+	if err := policy(mk("https://eu.finalfantasyxiv.com/"), via); err == nil {
+		t.Fatal("redirect beyond the hop limit allowed")
+	}
+}

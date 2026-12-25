@@ -1,6 +1,15 @@
 const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
+const { MongoRateLimitStore } = require('./mongoRateLimitStore');
 
 const MINUTE = 60 * 1000;
+
+function getRateLimitStoreMode() {
+    return String(process.env.RATE_LIMIT_STORE || 'memory')
+        .trim()
+        .toLowerCase() === 'mongo'
+        ? 'mongo'
+        : 'memory';
+}
 
 // Uses Express's resolved req.ip (governed by TRUST_PROXY); never trusts spoofable CDN headers.
 const clientIpKey = (req) => {
@@ -8,38 +17,51 @@ const clientIpKey = (req) => {
     return typeof ipKeyGenerator === 'function' ? ipKeyGenerator(rawIp) : rawIp;
 };
 
-const createLimiter = (limit, windowMs, message, options = {}) => rateLimit({
-    windowMs,
-    limit,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    keyGenerator: clientIpKey,
-    message: { error: message },
-    ...options
-});
+const createLimiter = (prefix, limit, windowMs, message, options = {}) => {
+    const store = getRateLimitStoreMode() === 'mongo' ? new MongoRateLimitStore(prefix) : undefined;
+    return rateLimit({
+        windowMs,
+        limit,
+        standardHeaders: 'draft-7',
+        legacyHeaders: false,
+        keyGenerator: clientIpKey,
+        message: { error: message },
+        ...(store ? { store } : {}),
+        ...options
+    });
+};
 
 const hasWorld = (req) => typeof req.query.world === 'string' && req.query.world.trim() !== '';
 
 module.exports = {
     // Safety net for every /api route
-    apiLimiter: createLimiter(300, MINUTE, 'Too many requests. Please slow down.'),
+    apiLimiter: createLimiter('api', 300, MINUTE, 'Too many requests. Please slow down.'),
 
-    // Each search can fan out to several Lodestone page requests
-    searchLimiter: createLimiter(30, MINUTE, 'Too many search requests. Please try again later.'),
+    // Protects the Lodestone scraper proxy from search floods
+    searchLimiter: createLimiter('search', 30, MINUTE, 'Too many search requests. Please try again later.'),
 
-    // Searches without a world fetch the most pages, so they get a much tighter budget
+    // Worldless searches can hit 2 Lodestone queries on fallback and trigger wider upserts
     worldlessSearchLimiter: createLimiter(
+        'worldless',
         5,
         MINUTE,
         'Too many searches without a world selected. Pick a world or try again in a minute.',
         { skip: hasWorld }
     ),
 
-    writeLimiter: createLimiter(20, MINUTE, 'Too many changes. Please try again later.'),
-    voteLimiter: createLimiter(60, MINUTE, 'Too many votes. Please slow down.'),
-    reportLimiter: createLimiter(10, 15 * MINUTE, 'Too many reports. Please try again later.'),
-    syncLimiter: createLimiter(30, MINUTE, 'Too many requests. Please try again later.'),
-    suggestLimiter: createLimiter(120, MINUTE, 'Too many autocomplete requests. Please slow down.'),
-    bulkRatingsLimiter: createLimiter(60, MINUTE, 'Too many requests. Please try again later.'),
-    clientIpKey
+    writeLimiter: createLimiter('write', 20, MINUTE, 'Too many changes. Please try again later.'),
+    voteLimiter: createLimiter('vote', 60, MINUTE, 'Too many votes. Please slow down.'),
+    reportLimiter: createLimiter('report', 10, 15 * MINUTE, 'Too many reports. Please try again later.'),
+    syncLimiter: createLimiter('sync', 30, MINUTE, 'Too many requests. Please try again later.'),
+    suggestLimiter: createLimiter('suggest', 120, MINUTE, 'Too many autocomplete requests. Please slow down.'),
+    bulkRatingsLimiter: createLimiter('bulkRatings', 60, MINUTE, 'Too many requests. Please try again later.'),
+    // Public character lookups can trigger background Lodestone refreshes for stale characters
+    characterLookupLimiter: createLimiter(
+        'characterLookup',
+        60,
+        MINUTE,
+        'Too many character lookups. Please slow down.'
+    ),
+    clientIpKey,
+    getRateLimitStoreMode
 };

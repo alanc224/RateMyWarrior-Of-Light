@@ -39,9 +39,9 @@ export default function Pagination({ currentPage, totalPages, onPageChange }: Pa
         type="button"
         onClick={() => onPageChange(currentPage - 1)}
         disabled={currentPage <= 1}
-        className="pagination__button"
+        className="primary-btn pagination__button"
       >
-        ← Previous
+        <span aria-hidden="true">← </span>Previous
       </button>
 
       <div className="pagination__pages">
@@ -68,9 +68,9 @@ export default function Pagination({ currentPage, totalPages, onPageChange }: Pa
         type="button"
         onClick={() => onPageChange(currentPage + 1)}
         disabled={currentPage >= totalPages}
-        className="pagination__button"
+        className="primary-btn pagination__button"
       >
-        Next →
+        Next<span aria-hidden="true"> →</span>
       </button>
     </nav>
   );

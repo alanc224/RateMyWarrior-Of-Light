@@ -14,7 +14,7 @@ interface UsersTableProps {
   onSearchInputChange: (value: string) => void;
   onSearchSubmit: () => void;
   onPageChange: (page: number) => void;
-  onToggleBan: (userId: string) => void;
+  onRequestToggleBan: (account: ModUserAccount) => void;
   onChangeRole: (userId: string, currentRole: UserRole) => void;
   onRequestDelete: (account: ModUserAccount) => void;
 }
@@ -32,7 +32,7 @@ export default function UsersTable({
   onSearchInputChange,
   onSearchSubmit,
   onPageChange,
-  onToggleBan,
+  onRequestToggleBan,
   onChangeRole,
   onRequestDelete,
 }: UsersTableProps) {
@@ -65,7 +65,9 @@ export default function UsersTable({
       </div>
 
       {loading ? (
-        <p className="muted-text mod-loading-text">Loading users...</p>
+        <p className="muted-text mod-loading-text" role="status">
+          Loading users...
+        </p>
       ) : users.length === 0 ? (
         <p className="muted-text mod-empty-text">No users found.</p>
       ) : (
@@ -116,7 +118,15 @@ export default function UsersTable({
                             disabled={isBusy}
                             onClick={() => onChangeRole(account.id, account.role)}
                           >
-                            {account.role === 'mod' ? '❌ Demote to User' : '👑 Promote to Mod'}
+                            {account.role === 'mod' ? (
+                              <>
+                                <span aria-hidden="true">❌ </span>Demote to User
+                              </>
+                            ) : (
+                              <>
+                                <span aria-hidden="true">👑 </span>Promote to Mod
+                              </>
+                            )}
                           </button>
                         )}
 
@@ -125,7 +135,7 @@ export default function UsersTable({
                             type="button"
                             className={`btn-mod ${account.status === 'active' ? 'ban' : 'unban'}`}
                             disabled={isBusy}
-                            onClick={() => onToggleBan(account.id)}
+                            onClick={() => onRequestToggleBan(account)}
                           >
                             {account.status === 'active' ? 'Ban' : 'Unban'}
                           </button>

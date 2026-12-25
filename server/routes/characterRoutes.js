@@ -1,12 +1,14 @@
 const express = require('express');
-const axios = require('axios');
 const { searchLimiter, worldlessSearchLimiter } = require('../middleware/rateLimits');
-const { proxyBaseUrl, proxyHeaders } = require('../services/proxy');
+const { fetchProxyJson, ProxyHttpError } = require('../services/proxy');
 const { upsertSearchCharacters } = require('../services/characters');
+const { isValidSearchName, normalizeValidWorld } = require('../utils/validation');
 const {
     makeSearchCacheKey,
     getCachedSearch,
     setCachedSearch,
+    getFailedSearch,
+    setFailedSearch,
     inFlightSearches,
     recordSearchStat
 } = require('../services/searchCache');
@@ -15,8 +17,8 @@ const router = express.Router();
 
 const MAX_NAME_LENGTH = 40;
 const MAX_WORLD_LENGTH = 30;
-const MAX_PAGES_WITH_WORLD = 20;
-const MAX_PAGES_WITHOUT_WORLD = 20;
+const MAX_SEARCH_PAGES = 20;
+const PAGE_NUM_RE = /^\d+$/;
 
 function normalizeProxyResponse(data, requestedPage) {
     if (Array.isArray(data)) {
@@ -28,16 +30,20 @@ function normalizeProxyResponse(data, requestedPage) {
         };
     }
 
-    const results = Array.isArray(data?.Results)
-        ? data.Results
-        : Array.isArray(data?.results)
-            ? data.results
-            : [];
-    const page = Number(data?.Page ?? data?.page) || requestedPage;
-    const totalPages = Math.max(1, Number(data?.TotalPages ?? data?.totalPages) || 1);
+    if (!data || typeof data !== 'object') {
+        throw new ProxyHttpError('Unexpected non-object search response from proxy.', 502);
+    }
+
+    const rawResults = Array.isArray(data.Results) ? data.Results : Array.isArray(data.results) ? data.results : null;
+    if (rawResults === null) {
+        throw new ProxyHttpError('Malformed search response from proxy.', 502);
+    }
+
+    const page = Number(data.Page ?? data.page) || requestedPage;
+    const totalPages = Math.max(1, Number(data.TotalPages ?? data.totalPages) || 1);
 
     return {
-        results,
+        results: rawResults,
         page,
         totalPages,
         paginated: true
@@ -45,47 +51,82 @@ function normalizeProxyResponse(data, requestedPage) {
 }
 
 async function fetchSearchResults(cacheKey, name, world, page) {
-    const response = await axios.get(`${proxyBaseUrl()}/character/search`, {
+    const data = await fetchProxyJson('/character/search', {
         params: { name, world, page },
-        headers: proxyHeaders(),
-        timeout: 30000
+        timeoutMs: 30000
     });
-    const payload = normalizeProxyResponse(response.data, page);
+    const payload = normalizeProxyResponse(data, page);
     setCachedSearch(cacheKey, payload);
     // Persist searched characters in MongoDB in the background (0 extra Lodestone requests)
     void upsertSearchCharacters(payload.results);
     return payload;
 }
 
+function sendSearchError(res, error) {
+    if (error.status === 429) {
+        return res.status(429).json({ error: 'The Lodestone is rate limiting searches. Please try again shortly.' });
+    }
+    if (error.status === 503) {
+        return res.status(503).json({ error: 'Character search is busy right now. Please try again shortly.' });
+    }
+    if (error.status === 400) {
+        return res.status(400).json({ error: 'Invalid search. Use a first name, or a first and last name.' });
+    }
+    if (!error.status) {
+        return res.status(503).json({ error: 'Character search is temporarily unavailable.' });
+    }
+    return res.status(502).json({ error: 'Character search failed. Please try again.' });
+}
+
 // Character search (scraped from the Lodestone one page at a time by the proxy)
 router.get('/', searchLimiter, worldlessSearchLimiter, async (req, res) => {
     const characterName = typeof req.query.name === 'string' ? req.query.name.trim() : '';
-    const worldName = typeof req.query.world === 'string' ? req.query.world.trim() : '';
-    const maxPages = worldName ? MAX_PAGES_WITH_WORLD : MAX_PAGES_WITHOUT_WORLD;
-    const rawPage = req.query.page === undefined ? 1 : Number.parseInt(String(req.query.page), 10);
+    const rawWorld = typeof req.query.world === 'string' ? req.query.world.trim() : '';
 
-    if (!characterName || characterName.length > MAX_NAME_LENGTH) {
-        return res.status(400).json({ error: `A character name of up to ${MAX_NAME_LENGTH} characters is required.` });
+    if (!characterName || characterName.length > MAX_NAME_LENGTH || !isValidSearchName(characterName)) {
+        return res.status(400).json({
+            error: 'Use 1 or 2 FFXIV character name words (letters, apostrophes, or hyphens, up to 15 characters each).'
+        });
     }
-    if (worldName.length > MAX_WORLD_LENGTH) {
+    if (rawWorld.length > MAX_WORLD_LENGTH) {
         return res.status(400).json({ error: 'Invalid world name.' });
     }
-    if (!Number.isInteger(rawPage) || rawPage < 1 || rawPage > maxPages) {
-        return res.status(400).json({ error: `Page must be a whole number between 1 and ${maxPages}.` });
+    const worldName = normalizeValidWorld(rawWorld);
+    if (worldName === null) {
+        return res.status(400).json({ error: 'Invalid world or data center name.' });
     }
 
-    const cacheKey = makeSearchCacheKey(worldName, characterName, rawPage);
+    let page = 1;
+    if (req.query.page !== undefined) {
+        if (typeof req.query.page !== 'string' || !PAGE_NUM_RE.test(req.query.page.trim())) {
+            return res.status(400).json({ error: `Page must be a whole number between 1 and ${MAX_SEARCH_PAGES}.` });
+        }
+        page = Number(req.query.page.trim());
+        if (page < 1 || page > MAX_SEARCH_PAGES) {
+            return res.status(400).json({ error: `Page must be a whole number between 1 and ${MAX_SEARCH_PAGES}.` });
+        }
+    }
+
+    const cacheKey = makeSearchCacheKey(worldName, characterName, page);
     const cached = getCachedSearch(cacheKey);
     if (cached) {
         recordSearchStat(true);
         return res.json(cached);
+    }
+    const recentFailure = getFailedSearch(cacheKey);
+    if (recentFailure) {
+        return sendSearchError(res, recentFailure);
     }
 
     try {
         let pending = inFlightSearches.get(cacheKey);
         const wasCoalesced = Boolean(pending);
         if (!pending) {
-            pending = fetchSearchResults(cacheKey, characterName, worldName, rawPage)
+            pending = fetchSearchResults(cacheKey, characterName, worldName, page)
+                .catch((error) => {
+                    setFailedSearch(cacheKey, { status: error.status, message: error.message });
+                    throw error;
+                })
                 .finally(() => inFlightSearches.delete(cacheKey));
             inFlightSearches.set(cacheKey, pending);
         }
@@ -93,14 +134,8 @@ router.get('/', searchLimiter, worldlessSearchLimiter, async (req, res) => {
         recordSearchStat(wasCoalesced);
         res.json(payload);
     } catch (error) {
-        console.error('Error fetching from ffxivapi:', error.response?.status || error.message);
-        if (error.response?.status === 429) {
-            return res.status(429).json({ error: 'The Lodestone is rate limiting searches. Please try again shortly.' });
-        }
-        if (!error.response) {
-            return res.status(503).json({ error: 'Character search is temporarily unavailable.' });
-        }
-        res.status(502).json({ error: 'Character search failed. Please try again.' });
+        console.error('Error fetching from ffxivapi:', error.status || error.message);
+        sendSearchError(res, error);
     }
 });
 

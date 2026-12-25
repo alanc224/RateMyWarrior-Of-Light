@@ -1,7 +1,7 @@
 // FFXIV World Data organized by Data Center
 // Source: https://na.finalfantasyxiv.com/lodestone/worldstatus/
 
-export interface World {
+interface World {
   name: string;
   dataCenter: string;
   region: string;

@@ -1,12 +1,15 @@
 import type { PlayerInfo } from '../types/player';
+import type { CharacterReviewStats } from '../types/review';
 import type { UserRole } from '../hooks/useUserRole';
-import { ApiError, apiRequest, isAbortError } from './http';
+import { normalizeCharacter } from '../utils/character';
+import type { CharacterSummary } from '../utils/character';
+import { ApiError, apiRequest, apiRequestWithBody } from './http';
 
 interface LodestoneSearchResult {
-  ID: number;
+  ID: number | string;
   Name: string;
   World: string;
-  Avatar: string;
+  Avatar?: string;
 }
 
 export interface CharacterRating {
@@ -32,6 +35,7 @@ export interface ApiReview {
   rating: number;
   comment: string;
   date: string | null;
+  editedAt?: string | null;
   playAgain: boolean;
   recommend: boolean;
   contentType?: string;
@@ -52,13 +56,20 @@ export interface ReviewPayload {
 
 export interface ModReport {
   _id: string;
+  reviewId: string;
+  reason: string;
   characterName: string;
   server: string;
-  reason: string;
-  reviewId: string;
+  // The review's current text when it still exists
   reviewContent: string;
-  reporterUsername: string;
   reviewOwnerUsername: string;
+  reporterUsername: string;
+  timestamp: string;
+}
+
+export interface ModReportsResponse {
+  reports: ModReport[];
+  totalCount: number;
 }
 
 export interface ModUserAccount {
@@ -93,21 +104,43 @@ export interface SearchCharactersResponse {
 }
 
 interface RawSearchPageResponse {
-  results?: LodestoneSearchResult[];
-  page?: number;
-  totalPages?: number;
-  paginated?: boolean;
+  results?: unknown;
+  page?: unknown;
+  totalPages?: unknown;
+  paginated?: unknown;
 }
 
-const BULK_RATINGS_CHUNK_SIZE = 1000;
+// Server-side cap for the bulk ratings endpoint
+const MAX_BULK_RATING_IDS = 1000;
+
+export const SEARCH_BUSY_MESSAGE = 'Character search is busy right now. Please try again shortly.';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isLodestoneResult(value: unknown): value is LodestoneSearchResult {
+  return (
+    isRecord(value) &&
+    (typeof value.ID === 'number' || typeof value.ID === 'string') &&
+    typeof value.Name === 'string' &&
+    typeof value.World === 'string'
+  );
+}
 
 function mapLodestoneResult(char: LodestoneSearchResult): PlayerInfo {
   return {
     id: String(char.ID),
     characterName: char.Name,
     serverName: char.World,
-    portrait: char.Avatar,
+    portrait: typeof char.Avatar === 'string' ? char.Avatar : undefined,
   };
+}
+
+function toPositiveInt(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 1
+    ? Math.floor(value)
+    : fallback;
 }
 
 /**
@@ -121,38 +154,47 @@ export async function searchCharacters(
   signal?: AbortSignal
 ): Promise<SearchCharactersResponse> {
   const params = new URLSearchParams({ name, world, page: String(page) });
+
+  let data: unknown;
   try {
-    const data = await apiRequest<RawSearchPageResponse | LodestoneSearchResult[] | null>(
-      `/api/characters?${params.toString()}`,
-      {
-        signal,
-        fallbackError: 'Failed to search characters. Please try again.',
-      }
-    );
-
-    if (Array.isArray(data)) {
-      return {
-        results: data.map(mapLodestoneResult),
-        page: 1,
-        totalPages: 1,
-        paginated: false,
-      };
-    }
-
-    const rawResults = Array.isArray(data?.results) ? data.results : [];
-    return {
-      results: rawResults.map(mapLodestoneResult),
-      page: data?.page ?? page,
-      totalPages: Math.max(1, data?.totalPages ?? 1),
-      paginated: Boolean(data?.paginated),
-    };
+    data = await apiRequest(`/api/characters?${params.toString()}`, {
+      signal,
+      fallbackError: 'Failed to search characters. Please try again.',
+    });
   } catch (error) {
-    if (isAbortError(error)) throw error;
-    console.error('Error searching characters:', error);
-    throw error instanceof Error
-      ? error
-      : new Error('Failed to search characters. Please try again.');
+    // The Lodestone proxy sheds load with 503 (busy) or 429 (rate limited)
+    if (error instanceof ApiError && (error.status === 503 || error.status === 429)) {
+      throw new ApiError(SEARCH_BUSY_MESSAGE, error.status);
+    }
+    throw error;
   }
+
+  if (Array.isArray(data)) {
+    return {
+      results: data.filter(isLodestoneResult).map(mapLodestoneResult),
+      page: 1,
+      totalPages: 1,
+      paginated: false,
+    };
+  }
+
+  const raw: RawSearchPageResponse = isRecord(data) ? data : {};
+  const rawResults = Array.isArray(raw.results) ? raw.results : [];
+  return {
+    results: rawResults.filter(isLodestoneResult).map(mapLodestoneResult),
+    page: toPositiveInt(raw.page, page),
+    totalPages: toPositiveInt(raw.totalPages, 1),
+    paginated: Boolean(raw.paginated),
+  };
+}
+
+function isSuggestion(value: unknown): value is CharacterSuggestion {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    typeof value.name === 'string' &&
+    typeof value.server === 'string'
+  );
 }
 
 // Fast DB-only autocomplete suggestions from characters already stored in MongoDB
@@ -169,80 +211,166 @@ export async function suggestCharacters(
     params.set('world', world.trim());
   }
 
-  const data = await apiRequest<CharacterSuggestion[]>(
-    `/api/players/suggest?${params.toString()}`,
-    {
-      signal,
-      fallbackError: 'Failed to load suggestions.',
-    }
-  );
-  return Array.isArray(data) ? data : [];
+  const data = await apiRequest(`/api/players/suggest?${params.toString()}`, {
+    signal,
+    fallbackError: 'Failed to load suggestions.',
+  });
+  if (!Array.isArray(data)) return [];
+  return data
+    .filter(isSuggestion)
+    .map((s) => ({ ...s, portrait: typeof s.portrait === 'string' ? s.portrait : '' }));
 }
 
-// Average rating and review count for each character ID (IDs without reviews are omitted)
+function isCharacterRating(value: unknown): value is CharacterRating {
+  return (
+    isRecord(value) &&
+    (typeof value.characterId === 'string' || typeof value.characterId === 'number') &&
+    typeof value.rating === 'number' &&
+    typeof value.reviewCount === 'number'
+  );
+}
+
+// Average rating and review count for each character ID (IDs without reviews are omitted).
+// Callers send one search page (≤ 50 IDs); the list is capped at the server's 1000-ID limit.
 export async function fetchBulkRatings(
   ids: string[],
   signal?: AbortSignal
 ): Promise<CharacterRating[]> {
   if (ids.length === 0) return [];
 
-  const chunks: string[][] = [];
-  for (let i = 0; i < ids.length; i += BULK_RATINGS_CHUNK_SIZE) {
-    chunks.push(ids.slice(i, i + BULK_RATINGS_CHUNK_SIZE));
-  }
-
-  const responses = await Promise.all(
-    chunks.map((chunk) =>
-      apiRequest<CharacterRating[]>('/api/players/ratings/bulk', {
-        method: 'POST',
-        body: { ids: chunk },
-        signal,
-        fallbackError: 'Failed to load ratings.',
-      })
-    )
-  );
-  return responses.flat();
+  const data = await apiRequest('/api/players/ratings/bulk', {
+    method: 'POST',
+    body: { ids: ids.slice(0, MAX_BULK_RATING_IDS) },
+    signal,
+    fallbackError: 'Failed to load ratings.',
+  });
+  if (!Array.isArray(data)) return [];
+  return data.filter(isCharacterRating).map((r) => ({ ...r, characterId: String(r.characterId) }));
 }
 
-export async function fetchCharacter(id: string, signal?: AbortSignal): Promise<unknown | null> {
+// Returns the stored character, or null when it isn't stored (404) or the ID is invalid (400)
+export async function fetchCharacter(
+  id: string,
+  signal?: AbortSignal
+): Promise<CharacterSummary | null> {
+  let data: unknown;
   try {
-    return await apiRequest<unknown>(`/api/players/${encodeURIComponent(id)}`, {
+    data = await apiRequest(`/api/players/${encodeURIComponent(id)}`, {
       signal,
       fallbackError: 'Could not load character.',
     });
   } catch (error) {
-    if (error instanceof ApiError && error.status === 404) {
+    if (error instanceof ApiError && (error.status === 404 || error.status === 400)) {
       return null;
     }
     throw error;
   }
+
+  if (data === null) return null;
+  const character = normalizeCharacter(data, id);
+  if (!character) {
+    throw new Error('Received invalid character data. Please try again.');
+  }
+  return character;
 }
 
 // Stores a character for a signed-in user; details are fetched from the Lodestone by the server
-export function syncCharacter(id: string, token: string, signal?: AbortSignal): Promise<unknown> {
-  return apiRequest<unknown>('/api/players/sync', {
+export async function syncCharacter(
+  id: string,
+  token: string,
+  signal?: AbortSignal
+): Promise<CharacterSummary> {
+  const data = await apiRequestWithBody('/api/players/sync', {
     method: 'POST',
     body: { id },
     token,
     signal,
     fallbackError: 'Failed to sync character.',
   });
+  const character = normalizeCharacter(data, id);
+  if (!character) {
+    throw new Error('Received invalid character data. Please try again.');
+  }
+  return character;
+}
+
+function isApiReview(value: unknown): value is ApiReview {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    typeof value.rating === 'number' &&
+    typeof value.comment === 'string'
+  );
+}
+
+export interface PaginatedCharacterReviewsResponse {
+  reviews: ApiReview[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  stats?: CharacterReviewStats;
+  hasOwnReview?: boolean;
+}
+
+export interface PaginatedUserReviewsResponse {
+  reviews: ApiReview[];
+  totalCount?: number;
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+function parseReviewStats(value: unknown): CharacterReviewStats | undefined {
+  if (!isRecord(value)) return undefined;
+  if (
+    typeof value.totalReviews !== 'number' ||
+    typeof value.roundedAverage !== 'number' ||
+    !Array.isArray(value.dynamicRatings) ||
+    typeof value.playAgainPercent !== 'number' ||
+    typeof value.recommendPercent !== 'number'
+  ) {
+    return undefined;
+  }
+  return {
+    totalReviews: value.totalReviews,
+    roundedAverage: value.roundedAverage,
+    dynamicRatings: value.dynamicRatings.map((n) => (typeof n === 'number' ? n : 0)),
+    playAgainPercent: value.playAgainPercent,
+    recommendPercent: value.recommendPercent,
+  };
 }
 
 export async function fetchCharacterReviews(
   characterId: string,
-  token?: string | null,
-  signal?: AbortSignal
-): Promise<ApiReview[]> {
-  const data = await apiRequest<{ reviews?: ApiReview[] }>(
-    `/api/reviews/${encodeURIComponent(characterId)}/reviews`,
+  options: {
+    token?: string | null;
+    cursor?: string | null;
+    limit?: number;
+    signal?: AbortSignal;
+  } = {}
+): Promise<PaginatedCharacterReviewsResponse> {
+  const params = new URLSearchParams();
+  if (options.limit !== undefined) params.set('limit', String(options.limit));
+  if (options.cursor) params.set('cursor', options.cursor);
+  const qs = params.toString();
+
+  const data = await apiRequest(
+    `/api/reviews/${encodeURIComponent(characterId)}/reviews${qs ? `?${qs}` : ''}`,
     {
-      token,
-      signal,
+      token: options.token,
+      signal: options.signal,
       fallbackError: 'Failed to fetch reviews.',
     }
   );
-  return Array.isArray(data?.reviews) ? data.reviews : [];
+  if (!isRecord(data)) {
+    return { reviews: [], nextCursor: null, hasMore: false };
+  }
+  const reviews = Array.isArray(data.reviews) ? data.reviews.filter(isApiReview) : [];
+  return {
+    reviews,
+    nextCursor: typeof data.nextCursor === 'string' ? data.nextCursor : null,
+    hasMore: data.hasMore === true,
+    stats: parseReviewStats(data.stats),
+    hasOwnReview: typeof data.hasOwnReview === 'boolean' ? data.hasOwnReview : undefined,
+  };
 }
 
 export async function fetchMyCharacterReview(
@@ -250,7 +378,7 @@ export async function fetchMyCharacterReview(
   token: string,
   signal?: AbortSignal
 ): Promise<ApiReview | null> {
-  const data = await apiRequest<{ review?: ApiReview | null }>(
+  const data = await apiRequest<{ review?: unknown }>(
     `/api/reviews/${encodeURIComponent(characterId)}/mine`,
     {
       token,
@@ -258,20 +386,42 @@ export async function fetchMyCharacterReview(
       fallbackError: 'Failed to check your existing review.',
     }
   );
-  return data?.review ?? null;
+  return isApiReview(data?.review) ? data.review : null;
 }
 
-export async function fetchUserReviews(token: string, signal?: AbortSignal): Promise<ApiReview[]> {
-  const data = await apiRequest<ApiReview[]>('/api/reviews/user', {
+export async function fetchUserReviews(
+  token: string,
+  options: { cursor?: string | null; limit?: number; signal?: AbortSignal } = {}
+): Promise<PaginatedUserReviewsResponse> {
+  const params = new URLSearchParams();
+  if (options.limit !== undefined) params.set('limit', String(options.limit));
+  if (options.cursor) params.set('cursor', options.cursor);
+  const qs = params.toString();
+
+  const data = await apiRequest(`/api/reviews/user${qs ? `?${qs}` : ''}`, {
     token,
-    signal,
+    signal: options.signal,
     fallbackError: 'Failed to load your reviews.',
   });
-  return Array.isArray(data) ? data : [];
+  // Tolerate legacy bare-array responses while servers roll over
+  if (Array.isArray(data)) {
+    const reviews = data.filter(isApiReview);
+    return { reviews, totalCount: reviews.length, nextCursor: null, hasMore: false };
+  }
+  if (!isRecord(data)) {
+    return { reviews: [], totalCount: 0, nextCursor: null, hasMore: false };
+  }
+  const reviews = Array.isArray(data.reviews) ? data.reviews.filter(isApiReview) : [];
+  return {
+    reviews,
+    totalCount: typeof data.totalCount === 'number' ? data.totalCount : undefined,
+    nextCursor: typeof data.nextCursor === 'string' ? data.nextCursor : null,
+    hasMore: data.hasMore === true,
+  };
 }
 
-export function createReview(payload: ReviewPayload, token: string): Promise<void> {
-  return apiRequest('/api/reviews', {
+export async function createReview(payload: ReviewPayload, token: string): Promise<void> {
+  await apiRequest('/api/reviews', {
     method: 'POST',
     body: payload,
     token,
@@ -279,12 +429,12 @@ export function createReview(payload: ReviewPayload, token: string): Promise<voi
   });
 }
 
-export function updateReview(
+export async function updateReview(
   reviewId: string,
   payload: ReviewPayload,
   token: string
 ): Promise<void> {
-  return apiRequest(`/api/reviews/${encodeURIComponent(reviewId)}`, {
+  await apiRequest(`/api/reviews/${encodeURIComponent(reviewId)}`, {
     method: 'PUT',
     body: payload,
     token,
@@ -292,29 +442,45 @@ export function updateReview(
   });
 }
 
-export function deleteReview(reviewId: string, token: string): Promise<void> {
-  return apiRequest(`/api/reviews/${encodeURIComponent(reviewId)}`, {
+export async function deleteReview(reviewId: string, token: string): Promise<void> {
+  await apiRequest(`/api/reviews/${encodeURIComponent(reviewId)}`, {
     method: 'DELETE',
     token,
     fallbackError: 'Failed to delete the review.',
   });
 }
 
-export function voteOnReview(
+export interface VoteResult {
+  upvotes: number;
+  downvotes: number;
+  userVote: 'up' | 'down' | null;
+}
+
+// Returns the server's vote tallies, or null when the response didn't include them
+export async function voteOnReview(
   reviewId: string,
   voteType: 'up' | 'down' | null,
   token: string
-): Promise<{ upvotes: number; downvotes: number; userVote: 'up' | 'down' | null }> {
-  return apiRequest(`/api/reviews/${encodeURIComponent(reviewId)}/vote`, {
+): Promise<VoteResult | null> {
+  const data = await apiRequest(`/api/reviews/${encodeURIComponent(reviewId)}/vote`, {
     method: 'PATCH',
     body: { voteType },
     token,
     fallbackError: 'Failed to record your vote.',
   });
+  if (
+    isRecord(data) &&
+    typeof data.upvotes === 'number' &&
+    typeof data.downvotes === 'number' &&
+    (data.userVote === 'up' || data.userVote === 'down' || data.userVote === null)
+  ) {
+    return { upvotes: data.upvotes, downvotes: data.downvotes, userVote: data.userVote };
+  }
+  return null;
 }
 
-export function submitReport(reviewId: string, reason: string, token: string): Promise<void> {
-  return apiRequest('/api/reports', {
+export async function submitReport(reviewId: string, reason: string, token: string): Promise<void> {
+  await apiRequest('/api/reports', {
     method: 'POST',
     body: { reviewId, reason },
     token,
@@ -322,21 +488,41 @@ export function submitReport(reviewId: string, reason: string, token: string): P
   });
 }
 
-export async function fetchModReports(token: string, signal?: AbortSignal): Promise<ModReport[]> {
-  const data = await apiRequest<ModReport[]>('/api/mod/reports', {
+function isModReport(value: unknown): value is ModReport {
+  return isRecord(value) && typeof value._id === 'string' && typeof value.reviewId === 'string';
+}
+
+export async function fetchModReports(
+  token: string,
+  signal?: AbortSignal
+): Promise<ModReportsResponse> {
+  const data = await apiRequest('/api/mod/reports', {
     token,
     signal,
     fallbackError: 'Failed to load reports.',
   });
-  return Array.isArray(data) ? data : [];
+
+  // Tolerate the legacy bare-array response while servers roll over
+  const rawReports = Array.isArray(data)
+    ? data
+    : isRecord(data) && Array.isArray(data.reports)
+      ? data.reports
+      : [];
+  const reports = rawReports.filter(isModReport);
+  const totalCount =
+    isRecord(data) && typeof data.totalCount === 'number' && data.totalCount >= reports.length
+      ? data.totalCount
+      : reports.length;
+  return { reports, totalCount };
 }
 
-export function processModReport(
+// "keep" dismisses and "delete" removes the review; both resolve every report for that review
+export async function processModReport(
   reportId: string,
   action: 'keep' | 'delete',
   token: string
 ): Promise<void> {
-  return apiRequest(`/api/mod/reports/${encodeURIComponent(reportId)}`, {
+  await apiRequest(`/api/mod/reports/${encodeURIComponent(reportId)}`, {
     method: 'POST',
     body: { action },
     token,
@@ -344,7 +530,11 @@ export function processModReport(
   });
 }
 
-export function fetchModUsers(
+function isModUser(value: unknown): value is ModUserAccount {
+  return isRecord(value) && typeof value.id === 'string' && typeof value.username === 'string';
+}
+
+export async function fetchModUsers(
   token: string,
   options: { query?: string; limit?: number; offset?: number } = {},
   signal?: AbortSignal
@@ -355,26 +545,51 @@ export function fetchModUsers(
   if (options.offset !== undefined) params.set('offset', String(options.offset));
   const qs = params.toString();
 
-  return apiRequest<PaginatedUsersResponse>(`/api/mod/users${qs ? `?${qs}` : ''}`, {
+  const data = await apiRequestWithBody(`/api/mod/users${qs ? `?${qs}` : ''}`, {
     token,
     signal,
     fallbackError: 'Failed to fetch users.',
   });
+  if (!isRecord(data) || !Array.isArray(data.users)) {
+    throw new Error('Received an invalid user list from the server.');
+  }
+
+  const users = data.users.filter(isModUser);
+  return {
+    users,
+    totalCount: typeof data.totalCount === 'number' ? data.totalCount : users.length,
+    limit: typeof data.limit === 'number' ? data.limit : (options.limit ?? users.length),
+    offset: typeof data.offset === 'number' ? data.offset : (options.offset ?? 0),
+  };
 }
 
-export function toggleUserBan(
+// Sets the desired ban state (idempotent) and returns the resulting account status
+export async function setUserBanned(
   userId: string,
+  banned: boolean,
   token: string
 ): Promise<{ status: 'active' | 'banned' }> {
-  return apiRequest(`/api/mod/users/${encodeURIComponent(userId)}/toggle-ban`, {
+  const data = await apiRequest(`/api/mod/users/${encodeURIComponent(userId)}/toggle-ban`, {
     method: 'PATCH',
+    body: { banned },
     token,
     fallbackError: 'Failed to change account status.',
   });
+  const status =
+    isRecord(data) && (data.status === 'active' || data.status === 'banned')
+      ? data.status
+      : banned
+        ? 'banned'
+        : 'active';
+  return { status };
 }
 
-export function changeUserRole(userId: string, role: 'user' | 'mod', token: string): Promise<void> {
-  return apiRequest(`/api/mod/users/${encodeURIComponent(userId)}/change-role`, {
+export async function changeUserRole(
+  userId: string,
+  role: 'user' | 'mod',
+  token: string
+): Promise<void> {
+  await apiRequest(`/api/mod/users/${encodeURIComponent(userId)}/change-role`, {
     method: 'PATCH',
     body: { role },
     token,
@@ -382,18 +597,22 @@ export function changeUserRole(userId: string, role: 'user' | 'mod', token: stri
   });
 }
 
-export function deleteModUser(userId: string, token: string): Promise<void> {
-  return apiRequest(`/api/mod/users/${encodeURIComponent(userId)}`, {
+export async function deleteModUser(userId: string, token: string): Promise<void> {
+  await apiRequest(`/api/mod/users/${encodeURIComponent(userId)}`, {
     method: 'DELETE',
     token,
     fallbackError: 'Failed to delete user.',
   });
 }
 
-export function fetchAdminStats(token: string, signal?: AbortSignal): Promise<AdminStats> {
-  return apiRequest<AdminStats>('/api/admin/stats', {
+export async function fetchAdminStats(token: string, signal?: AbortSignal): Promise<AdminStats> {
+  const data = await apiRequestWithBody('/api/admin/stats', {
     token,
     signal,
     fallbackError: 'Failed to load statistics.',
   });
+  if (!isRecord(data)) {
+    throw new Error('Received invalid statistics from the server.');
+  }
+  return data as unknown as AdminStats;
 }

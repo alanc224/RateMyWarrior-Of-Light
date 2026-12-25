@@ -28,23 +28,25 @@
   letter-spacing: 0.05em;
 }
 
-.stat-card > h3 {
+.stat-card__value {
+  margin: 0;
   font-size: 1.6rem;
+  font-weight: 700;
   color: var(--color-text);
   overflow-wrap: anywhere;
 }
 
-.status-online {
-  color: var(--color-success) !important;
+.stat-card__value.status-online {
+  color: var(--color-success);
 }
 
-.status-degraded,
-.status-rate-limited {
-  color: var(--color-warning) !important;
+.stat-card__value.status-degraded,
+.stat-card__value.status-rate-limited {
+  color: var(--color-warning);
 }
 
-.status-offline {
-  color: var(--color-accent-light) !important;
+.stat-card__value.status-offline {
+  color: var(--color-accent-light);
 }
 
 .admin-alert-banner {

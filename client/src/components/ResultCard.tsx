@@ -1,56 +1,48 @@
+import { memo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import type { PlayerInfo } from '../types/player';
+import { loadDetailedPage, prefetchRoute } from '../routes/lazyPages';
 import './ResultCard.css';
 
 interface ResultCardProps {
   player: PlayerInfo;
-  onClick?: (player: PlayerInfo) => void;
 }
 
-function ResultCard({ player, onClick }: ResultCardProps) {
-  const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      onClick?.(player);
-    }
-  };
+const prefetchDetailedPage = () => prefetchRoute(loadDetailedPage);
+
+// Rendered keyed by player id, so portrait failure state resets per character
+function ResultCard({ player }: ResultCardProps) {
+  const [portraitFailed, setPortraitFailed] = useState(false);
+  const showPortrait = Boolean(player.portrait) && !portraitFailed;
 
   return (
-    <article
+    <Link
+      to={`/detailpage/${encodeURIComponent(player.id)}`}
+      state={player}
       className="result-card"
-      role="button"
-      tabIndex={0}
-      aria-label={`View profile for ${player.characterName} on ${player.serverName}`}
-      onClick={() => onClick?.(player)}
-      onKeyDown={handleKeyDown}
+      onMouseEnter={prefetchDetailedPage}
+      onFocus={prefetchDetailedPage}
     >
-      {/* Character Portrait */}
+      {/* Character Portrait (decorative: the name is announced by the heading) */}
       <div className="result-card__portrait-container">
-        {player.portrait ? (
+        {showPortrait ? (
           <img
             src={player.portrait}
-            alt={`${player.characterName}'s portrait`}
+            alt=""
             width={80}
             height={80}
             loading="lazy"
             decoding="async"
             className="result-card__portrait"
-            onError={(e) => {
-              e.currentTarget.style.display = 'none';
-              if (e.currentTarget.nextElementSibling) {
-                (e.currentTarget.nextElementSibling as HTMLElement).style.display = 'flex';
-              }
-            }}
+            onError={() => setPortraitFailed(true)}
           />
-        ) : null}
-        <div
-          className="result-card__portrait-fallback"
-          style={{ display: player.portrait ? 'none' : 'flex' }}
-          aria-hidden="true"
-        >
-          <span className="result-card__portrait-initial">
-            {player.characterName.charAt(0).toUpperCase()}
-          </span>
-        </div>
+        ) : (
+          <div className="result-card__portrait-fallback" aria-hidden="true">
+            <span className="result-card__portrait-initial">
+              {player.characterName.charAt(0).toUpperCase()}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Character Name */}
@@ -66,9 +58,9 @@ function ResultCard({ player, onClick }: ResultCardProps) {
               ★
             </span>
             <span className="result-card__rating-score">{player.rating.toFixed(1)}</span>
-            {player.reviewCount && (
+            {player.reviewCount ? (
               <span className="result-card__rating-count">({player.reviewCount})</span>
-            )}
+            ) : null}
           </div>
         ) : (
           <div className="result-card__no-rating">
@@ -76,8 +68,8 @@ function ResultCard({ player, onClick }: ResultCardProps) {
           </div>
         )}
       </div>
-    </article>
+    </Link>
   );
 }
 
-export default ResultCard;
+export default memo(ResultCard);

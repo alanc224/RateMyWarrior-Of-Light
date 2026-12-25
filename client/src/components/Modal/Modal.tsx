@@ -10,6 +10,12 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
+function getVisibleFocusable(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => el.getAttribute('aria-hidden') !== 'true'
+  );
+}
+
 interface ModalProps {
   titleId: string;
   title: string;
@@ -25,40 +31,47 @@ export default function Modal({
   closeDisabled = false,
   children,
 }: ModalProps) {
+  const overlayRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  const closeDisabledRef = useRef(closeDisabled);
+  const mouseDownOnOverlayRef = useRef(false);
 
-  // Move focus into the modal on mount and restore focus to the triggering element on close
+  onCloseRef.current = onClose;
+  closeDisabledRef.current = closeDisabled;
+
+  // Move focus into the modal, lock background scroll, and restore both on unmount
   useEffect(() => {
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
     const card = cardRef.current;
     if (card) {
-      const focusable = card.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
-      const firstTarget = focusable[0] ?? card;
-      firstTarget.focus();
+      const focusable = getVisibleFocusable(card);
+      (focusable[0] ?? card).focus();
     }
 
     return () => {
+      document.body.style.overflow = prevOverflow;
       if (previouslyFocused && document.contains(previouslyFocused)) {
         previouslyFocused.focus();
       }
     };
   }, []);
 
-  // Handle Escape dismissal and Tab/Shift+Tab focus trapping inside the modal
+  // Stable keydown listener for Escape dismissal and Tab/Shift+Tab focus trapping
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !closeDisabled) {
-        onClose();
+      if (event.key === 'Escape' && !closeDisabledRef.current) {
+        onCloseRef.current();
         return;
       }
 
       if (event.key !== 'Tab' || !cardRef.current) return;
 
-      const focusable = Array.from(
-        cardRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
-      ).filter((el) => el.getAttribute('aria-hidden') !== 'true');
-
+      const focusable = getVisibleFocusable(cardRef.current);
       if (focusable.length === 0) {
         event.preventDefault();
         cardRef.current.focus();
@@ -82,21 +95,41 @@ export default function Modal({
 
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [onClose, closeDisabled]);
+  }, []);
+
+  // Dismiss when clicking the dimmed backdrop (mouse-down and click both outside the dialog card)
+  useEffect(() => {
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+
+    const handleMouseDown = (event: MouseEvent) => {
+      mouseDownOnOverlayRef.current = event.target === overlay;
+    };
+    const handleClick = (event: MouseEvent) => {
+      if (mouseDownOnOverlayRef.current && event.target === overlay && !closeDisabledRef.current) {
+        onCloseRef.current();
+      }
+      mouseDownOnOverlayRef.current = false;
+    };
+
+    overlay.addEventListener('mousedown', handleMouseDown);
+    overlay.addEventListener('click', handleClick);
+    return () => {
+      overlay.removeEventListener('mousedown', handleMouseDown);
+      overlay.removeEventListener('click', handleClick);
+    };
+  }, []);
 
   return (
-    <div
-      className="modal-overlay"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      onClick={(event) => {
-        if (event.target === event.currentTarget && !closeDisabled) {
-          onClose();
-        }
-      }}
-    >
-      <div className="modal-card" ref={cardRef} tabIndex={-1}>
+    <div ref={overlayRef} className="modal-overlay">
+      <div
+        className="modal-card"
+        ref={cardRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
         <h3 id={titleId}>{title}</h3>
         {children}
       </div>

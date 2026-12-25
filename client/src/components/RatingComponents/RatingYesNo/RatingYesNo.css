@@ -28,20 +28,22 @@
 .image-radio__icon {
   width: 60%;
   height: 60%;
-  transform: scale(0);
-  opacity: 0;
+  transform: scale(0.82);
+  opacity: 0.45;
   transition:
     transform 0.2s ease,
     opacity 0.2s ease;
 }
 
-.image-radio:hover {
+.image-radio:hover,
+.image-radio:focus-visible {
   border-color: var(--color-accent);
-  transform: scale(1.1);
+  transform: scale(1.08);
   box-shadow: 0 4px 12px rgba(233, 69, 96, 0.3);
 }
 
 .image-radio:hover .image-radio__icon,
+.image-radio:focus-visible .image-radio__icon,
 .image-radio.selected .image-radio__icon {
   transform: scale(1);
   opacity: 1;
@@ -54,6 +56,5 @@
 }
 
 .image-radio:focus-visible {
-  outline: 2px solid var(--color-accent-light);
   outline-offset: 3px;
 }

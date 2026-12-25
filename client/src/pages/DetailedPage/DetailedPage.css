@@ -133,29 +133,15 @@
 }
 
 .rate-btn {
-  min-height: 48px;
-  min-width: 48px;
-  background: var(--gradient-accent);
   padding: 1rem 3.5rem;
-  border-radius: 0.5rem;
-  border: 2px solid var(--color-accent);
-  color: var(--color-text);
-  font-weight: 600;
   font-size: 1.125rem;
-  cursor: pointer;
-  transition:
-    transform 0.3s ease,
-    box-shadow 0.3s ease,
-    border-color 0.3s ease;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
 }
 
-.rate-btn:hover {
-  transform: translateY(-3px);
-  box-shadow: 0 8px 20px rgba(233, 69, 96, 0.5);
-  border-color: var(--color-accent-light);
+.detail-error-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1rem;
 }
 
 .action-button-group {
@@ -265,5 +251,13 @@
 
   .reviews-container {
     margin: 2rem 0;
+  }
+}
+
+@media (forced-colors: active) {
+  .player-rating-score {
+    background: none;
+    -webkit-text-fill-color: CanvasText;
+    color: CanvasText;
   }
 }

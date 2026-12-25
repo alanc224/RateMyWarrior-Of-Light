@@ -2,9 +2,14 @@ import { useState, useEffect, useRef, useId } from 'react';
 import { suggestCharacters } from '../../services/api';
 import type { CharacterSuggestion } from '../../services/api';
 import { isAbortError } from '../../services/http';
+import { LruCache } from '../../utils/lruCache';
 import './CharacterSearchInput.css';
 
 const SUGGEST_DEBOUNCE_MS = 200;
+const MAX_NAME_LENGTH = 40;
+
+// Shared across inputs (header + home) so retyping a recent query doesn't refetch
+const suggestionCache = new LruCache<string, CharacterSuggestion[]>(50);
 
 interface CharacterSearchInputProps {
   value: string;
@@ -17,7 +22,7 @@ interface CharacterSearchInputProps {
   ariaLabel?: string;
   wrapperClassName?: string;
   inputClassName?: string;
-  autoFocus?: boolean;
+  focusOnMount?: boolean;
 }
 
 export default function CharacterSearchInput({
@@ -28,21 +33,40 @@ export default function CharacterSearchInput({
   onSelectSuggestion,
   id,
   placeholder = 'Character name...',
-  ariaLabel = 'Character name',
+  ariaLabel,
   wrapperClassName = '',
   inputClassName = '',
-  autoFocus = false,
+  focusOnMount = false,
 }: CharacterSearchInputProps) {
   const listboxId = useId();
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const isFocusedRef = useRef(false);
+  // Pending debounce timer and in-flight request, cancelled on submit/select so the list can't reopen
+  const debounceTimerRef = useRef<number | null>(null);
+  const requestControllerRef = useRef<AbortController | null>(null);
 
   const [suggestions, setSuggestions] = useState<CharacterSuggestion[]>([]);
   const [isOpen, setIsOpen] = useState(false);
-  const [isFocused, setIsFocused] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [failedPortraits, setFailedPortraits] = useState<Set<string>>(() => new Set());
 
-  // Debounced DB lookup whenever input text or selected world changes
+  useEffect(() => {
+    if (focusOnMount) {
+      inputRef.current?.focus();
+    }
+  }, [focusOnMount]);
+
+  const cancelPendingSuggestions = () => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    requestControllerRef.current?.abort();
+    requestControllerRef.current = null;
+  };
+
+  // Debounced DB lookup only when input text or selected world changes (never on blur/focus)
   useEffect(() => {
     const trimmed = value.trim();
     if (trimmed.length < 2) {
@@ -52,14 +76,26 @@ export default function CharacterSearchInput({
       return;
     }
 
+    const cacheKey = `${trimmed}|${world.trim()}`;
+    const cached = suggestionCache.get(cacheKey);
+    if (cached) {
+      setSuggestions(cached);
+      setActiveIndex(-1);
+      setIsOpen(cached.length > 0 && isFocusedRef.current);
+      return;
+    }
+
     const controller = new AbortController();
+    requestControllerRef.current = controller;
     const timer = window.setTimeout(async () => {
+      debounceTimerRef.current = null;
       try {
         const results = await suggestCharacters(trimmed, world, controller.signal);
         if (!controller.signal.aborted) {
+          suggestionCache.set(cacheKey, results);
           setSuggestions(results);
           setActiveIndex(-1);
-          setIsOpen(results.length > 0 && isFocused);
+          setIsOpen(results.length > 0 && isFocusedRef.current);
         }
       } catch (error) {
         if (!isAbortError(error) && !controller.signal.aborted) {
@@ -68,12 +104,15 @@ export default function CharacterSearchInput({
         }
       }
     }, SUGGEST_DEBOUNCE_MS);
+    debounceTimerRef.current = timer;
 
     return () => {
       window.clearTimeout(timer);
       controller.abort();
+      if (debounceTimerRef.current === timer) debounceTimerRef.current = null;
+      if (requestControllerRef.current === controller) requestControllerRef.current = null;
     };
-  }, [value, world, isFocused]);
+  }, [value, world]);
 
   // Close dropdown when clicking outside (listener attached only while open)
   useEffect(() => {
@@ -91,6 +130,7 @@ export default function CharacterSearchInput({
   }, [isOpen]);
 
   const handleSelect = (suggestion: CharacterSuggestion) => {
+    cancelPendingSuggestions();
     setIsOpen(false);
     setActiveIndex(-1);
     onSelectSuggestion(suggestion);
@@ -122,7 +162,9 @@ export default function CharacterSearchInput({
     }
 
     if (event.key === 'Enter') {
+      cancelPendingSuggestions();
       setIsOpen(false);
+      setActiveIndex(-1);
       onSubmit();
     }
   };
@@ -134,6 +176,7 @@ export default function CharacterSearchInput({
   return (
     <div ref={wrapperRef} className={`char-search ${wrapperClassName}`.trim()}>
       <input
+        ref={inputRef}
         id={id}
         type="search"
         role="combobox"
@@ -144,18 +187,20 @@ export default function CharacterSearchInput({
         aria-label={ariaLabel}
         enterKeyHint="search"
         autoComplete="off"
+        maxLength={MAX_NAME_LENGTH}
         placeholder={placeholder}
         className={inputClassName}
         value={value}
-        autoFocus={autoFocus}
         onFocus={() => {
-          setIsFocused(true);
+          isFocusedRef.current = true;
           if (suggestions.length > 0 && value.trim().length >= 2) {
             setIsOpen(true);
           }
         }}
         onBlur={() => {
-          setIsFocused(false);
+          isFocusedRef.current = false;
+          setIsOpen(false);
+          setActiveIndex(-1);
         }}
         onChange={(e) => {
           onChange(e.target.value);
@@ -177,6 +222,7 @@ export default function CharacterSearchInput({
                 id={`${listboxId}-opt-${index}`}
                 type="button"
                 role="option"
+                tabIndex={-1}
                 aria-selected={isActive}
                 className={`char-search__option ${isActive ? 'char-search__option--active' : ''}`}
                 onMouseDown={(e) => e.preventDefault()}

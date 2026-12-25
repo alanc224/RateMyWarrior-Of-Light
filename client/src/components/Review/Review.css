@@ -4,7 +4,7 @@
   gap: 2rem;
   background:
     linear-gradient(135deg, #0a0a15 0%, var(--color-surface) 100%) padding-box,
-    linear-gradient(135deg, var(--color-accent) 0%, var(--color-border) 100%) border-box;
+    var(--gradient-accent) border-box;
   border: 2px solid transparent;
   border-radius: 1rem;
   padding: 2rem;
@@ -199,6 +199,7 @@
   display: flex;
   align-items: center;
   margin-bottom: 5px;
+  padding-right: 7rem;
 }
 
 .review-footer-row {
@@ -239,6 +240,11 @@
     border-color 0.2s ease;
 }
 
+.vote-btn:disabled {
+  opacity: 0.25;
+  cursor: not-allowed;
+}
+
 .vote-btn:not(:disabled):hover {
   color: #fff;
   background-color: rgba(255, 255, 255, 0.1);
@@ -267,6 +273,19 @@
   color: #f87171;
   background-color: rgba(248, 113, 113, 0.08);
   border-color: rgba(248, 113, 113, 0.25);
+}
+
+.review-date {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.2rem;
+}
+
+.review-edited-tag {
+  font-size: 0.78rem;
+  color: var(--color-text-subtle);
+  font-style: italic;
 }
 
 .review-actions-container {
@@ -347,6 +366,7 @@
     grid-column: 1;
     grid-row: 1;
     margin: 0;
+    padding-right: 0;
     align-self: center;
   }
 

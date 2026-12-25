@@ -3,7 +3,7 @@ package ffxivapi
 import (
 	"context"
 	"fmt"
-	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,61 +12,117 @@ import (
 
 // Character models FFXIV character data
 type Character struct {
-	ParsedAt time.Time
+	ParsedAt time.Time `json:"ParsedAt"`
 
-	ID    int
-	World string
+	ID    int    `json:"ID"`
+	World string `json:"World"`
 
-	Avatar   string
-	Portrait string
+	Avatar   string `json:"Avatar"`
+	Portrait string `json:"Portrait"`
 
-	Name    string
-	Nameday string
-	City    string
+	Name    string `json:"Name"`
+	Nameday string `json:"Nameday"`
+	City    string `json:"City"`
 
 	GC struct {
-		Name string
-		Rank string
-	}
+		Name string `json:"Name"`
+		Rank string `json:"Rank"`
+	} `json:"GC"`
 
 	FC struct {
-		ID   string
-		Name string
-	}
+		ID   string `json:"ID"`
+		Name string `json:"Name"`
+	} `json:"FC"`
 
-	ClassJobs []ClassJob
+	ClassJobs []ClassJob `json:"ClassJobs"`
 }
 
 // ClassJob stores the active class/job name and level for a character
 type ClassJob struct {
-	Name  string
-	Level int
+	Name  string `json:"Name"`
+	Level int    `json:"Level"`
 }
 
-// urlIdRegex extracts numeric IDs from lodestone URLs such as /lodestone/freecompany/9237023573225362244/
-var urlIdRegex = regexp.MustCompile(`/(\d+)/?$`)
+// parseTrailingNumericID extracts the final numeric path segment from Lodestone URLs
+// such as /lodestone/freecompany/9237023573225362244/ without regexp overhead.
+func parseTrailingNumericID(href string) string {
+	trimmed := strings.TrimRight(href, "/")
+	idx := strings.LastIndexByte(trimmed, '/')
+	if idx < 0 || idx == len(trimmed)-1 {
+		return ""
+	}
+	segment := trimmed[idx+1:]
+	for i := 0; i < len(segment); i++ {
+		if segment[i] < '0' || segment[i] > '9' {
+			return ""
+		}
+	}
+	return segment
+}
 
-// parseJobIconMap builds a src->jobName map dynamically from the page's own class/job list,
-// avoiding hardcoded Lodestone CDN hashes that break across expansions or CDN moves.
-func parseJobIconMap(doc *goquery.Document) map[string]string {
-	iconMap := make(map[string]string)
-	doc.Find(".character__level__list img[data-tooltip]").Each(func(_ int, sel *goquery.Selection) {
-		src, ok := sel.Attr("src")
-		if !ok || src == "" {
-			return
+// integers returns every run of ASCII digits in s as an int, in order (locale-independent).
+func integers(s string) []int {
+	var out []int
+	for i := 0; i < len(s); {
+		if s[i] < '0' || s[i] > '9' {
+			i++
+			continue
 		}
-		tooltip, ok := sel.Attr("data-tooltip")
-		if !ok || tooltip == "" {
-			return
+		j := i
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
 		}
-		// Normalize tooltips like "Ninja / Rogue" or "Blue Mage (Limited Job)"
-		name := strings.TrimSpace(strings.Split(tooltip, " / ")[0])
-		name = strings.TrimSpace(strings.TrimSuffix(name, "(Limited Job)"))
-		if name != "" {
-			iconMap[src] = name
+		if n, err := strconv.Atoi(s[i:j]); err == nil {
+			out = append(out, n)
 		}
+		i = j
+	}
+	return out
+}
+
+// firstInt returns the first integer in s, or 0 if there is none (e.g. "LEVEL 100", "Niveau 100", "レベル 100").
+func firstInt(s string) int {
+	if nums := integers(s); len(nums) > 0 {
+		return nums[0]
+	}
+	return 0
+}
+
+// stripTrailingParenthetical removes a trailing "(...)" or full-width "（...）" annotation such as
+// "(Limited Job)" without depending on its localized wording.
+func stripTrailingParenthetical(s string) string {
+	s = strings.TrimSpace(s)
+	for _, pair := range [][2]string{{"(", ")"}, {"（", "）"}} {
+		if strings.HasSuffix(s, pair[1]) {
+			if idx := strings.LastIndex(s, pair[0]); idx > 0 {
+				return strings.TrimSpace(s[:idx])
+			}
+		}
+	}
+	return s
+}
+
+// normalizeJobTooltip turns tooltips like "Ninja / Rogue" or "Blue Mage (Limited Job)" into the job name.
+// TODO: limited jobs are detected by their trailing parenthetical annotation; verify against non-English
+// Lodestone markup whether a structural marker (class/attribute) exists that would be more robust.
+func normalizeJobTooltip(tooltip string) string {
+	name, _, _ := strings.Cut(tooltip, "/")
+	return stripTrailingParenthetical(name)
+}
+
+func findActiveJobName(doc *goquery.Document, activeIcon string) string {
+	if activeIcon == "" {
+		return ""
+	}
+	var activeJob string
+	doc.Find(".character__level__list img[data-tooltip]").EachWithBreak(func(_ int, sel *goquery.Selection) bool {
+		if sel.AttrOr("src", "") == activeIcon {
+			activeJob = normalizeJobTooltip(sel.AttrOr("data-tooltip", ""))
+			return false
+		}
+		return true
 	})
-	return iconMap
+	return activeJob
 }
 
 // Character returns character data given its ID
@@ -74,45 +130,86 @@ func (api *FFXIVAPI) Character(id int) (*Character, error) {
 	return api.CharacterContext(context.Background(), id)
 }
 
-// CharacterContext returns character data given its ID while honoring context cancellation.
+// CharacterContext returns full character data given its ID while honoring context cancellation.
 func (api *FFXIVAPI) CharacterContext(ctx context.Context, id int) (*Character, error) {
-	doc, err := api.lodestone(ctx, fmt.Sprintf("/lodestone/character/%d/", id), nil)
-	if err != nil {
-		return nil, err
+	return api.fetchCharacter(ctx, id, false)
+}
+
+// CharacterSummaryContext returns only the lightweight identity fields (ID, Name, World, Avatar),
+// skipping expensive DOM scans for ClassJobs, Grand Company, Free Company, and Portrait.
+func (api *FFXIVAPI) CharacterSummaryContext(ctx context.Context, id int) (*Character, error) {
+	return api.fetchCharacter(ctx, id, true)
+}
+
+func (api *FFXIVAPI) fetchCharacter(ctx context.Context, id int, summaryOnly bool) (*Character, error) {
+	fullKey := fmt.Sprintf("full:%d", id)
+	summaryKey := fmt.Sprintf("summary:%d", id)
+	if api.CacheTTL > 0 {
+		api.ensureCaches()
+		// A cached full character satisfies both full and summary lookups
+		if cached, ok := api.charCache.get(fullKey); ok {
+			return cached, nil
+		}
+		if summaryOnly {
+			if cached, ok := api.charCache.get(summaryKey); ok {
+				return cached, nil
+			}
+		}
 	}
 
-	character := &Character{ID: id, ParsedAt: time.Now()}
+	query := fmt.Sprintf("/lodestone/character/%d/", id)
+	doc, err := api.lodestone(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("character %d: %w", id, err)
+	}
 
-	character.Name = strings.TrimSpace(doc.Find(".frame__chara__name").First().Text())
-	character.World = strings.TrimSpace(doc.Find(".frame__chara__world").First().Text())
+	name := strings.TrimSpace(doc.Find(".frame__chara__name").First().Text())
+	if name == "" {
+		return nil, fmt.Errorf("character %d: %w", id, api.parseFailure(query, "missing character profile"))
+	}
 
-	jobIconMap := parseJobIconMap(doc)
+	character := &Character{
+		ID:       id,
+		ParsedAt: time.Now().UTC(),
+		Name:     name,
+		World:    strings.TrimSpace(doc.Find(".frame__chara__world").First().Text()),
+		Avatar:   doc.Find(".frame__chara__face > img").First().AttrOr("src", ""),
+	}
+
+	if summaryOnly {
+		if api.CacheTTL > 0 {
+			api.charCache.set(summaryKey, character, api.CacheTTL)
+		}
+		return character, nil
+	}
+
 	activeIcon := doc.Find(".character__class_icon > img").First().AttrOr("src", "")
+	level := firstInt(doc.Find(".character__class__data > p").First().Text())
 	character.ClassJobs = append(character.ClassJobs, ClassJob{
-		Name:  jobIconMap[activeIcon],
-		Level: silentAtoi(strings.ReplaceAll(strings.TrimSpace(doc.Find(".character__class__data > p").Text()), "LEVEL ", "")),
+		Name:  findActiveJobName(doc, activeIcon),
+		Level: level,
 	})
 
-	character.Avatar = doc.Find(".frame__chara__face > img").First().AttrOr("src", "")
 	character.Portrait = doc.Find(".character__detail__image > a > img").First().AttrOr("src", "")
-
 	character.Nameday = strings.TrimSpace(doc.Find(".character-block__birth").First().Text())
 
 	details := doc.Find(".character__profile__data__detail").Children()
-	character.City = strings.TrimSpace(details.Eq(2).Find(".character-block__name").Text())
+	character.City = strings.TrimSpace(details.Eq(2).Find(".character-block__name").First().Text())
 
-	gc := strings.Split(strings.TrimSpace(details.Eq(3).Find(".character-block__name").Text()), " / ")
-	if len(gc) >= 2 {
-		character.GC.Name = strings.TrimSpace(gc[0])
-		character.GC.Rank = strings.TrimSpace(gc[1])
+	gcText := strings.TrimSpace(details.Eq(3).Find(".character-block__name").First().Text())
+	if gcName, gcRank, ok := strings.Cut(gcText, "/"); ok {
+		character.GC.Name = strings.TrimSpace(gcName)
+		character.GC.Rank = strings.TrimSpace(gcRank)
 	}
 
 	fc := doc.Find(".character__freecompany__name").Find("a").First()
-	matches := urlIdRegex.FindStringSubmatch(fc.AttrOr("href", ""))
-	if len(matches) >= 2 {
+	if fcID := parseTrailingNumericID(fc.AttrOr("href", "")); fcID != "" {
 		character.FC.Name = strings.TrimSpace(fc.Text())
-		character.FC.ID = matches[1]
+		character.FC.ID = fcID
 	}
 
+	if api.CacheTTL > 0 {
+		api.charCache.set(fullKey, character, api.CacheTTL)
+	}
 	return character, nil
 }

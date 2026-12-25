@@ -1,26 +1,111 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const router = express.Router();
 const ReviewModel = require('../models/reviews');
+const UserVoteModel = require('../models/userVote');
 const { getAuth } = require('@clerk/express');
 const { requireSignedIn } = require('../middleware/auth');
 const { writeLimiter, voteLimiter } = require('../middleware/rateLimits');
-const { globalUserHash, characterUserHash, voteHash } = require('../utils/hashing');
+const {
+    CURRENT_HASH_VERSION,
+    globalUserHash,
+    characterUserHash,
+    voteHash,
+    allGlobalUserHashes,
+    allCharacterUserHashes,
+    allVoteHashes,
+    isReviewOwner
+} = require('../utils/hashing');
 const { parseReviewFields, isValidCharacterId, isValidObjectId } = require('../utils/validation');
 const { ensureCharacter } = require('../services/characters');
 const { deleteReviewsByIds } = require('../services/reviews');
 
+const DEFAULT_REVIEWS_LIMIT = 10;
+const DEFAULT_USER_REVIEWS_LIMIT = 20;
+const MAX_REVIEWS_LIMIT = 50;
+
+const PUBLIC_REVIEW_PROJECTION =
+    'character_id character_name server rating comment date editedAt playAgain recommend contentType hash_user upvotedBy downvotedBy';
+
+function parseLimit(raw, fallback) {
+    if (raw === undefined) return fallback;
+    const n = Number.parseInt(String(raw), 10);
+    if (!Number.isFinite(n) || n < 1) return fallback;
+    return Math.min(n, MAX_REVIEWS_LIMIT);
+}
+
+// Encodes/decodes deterministic (date, _id) keyset cursors for character reviews
+function encodeReviewCursor(review) {
+    const ms = new Date(review.date).getTime();
+    return `${ms}_${String(review._id)}`;
+}
+
+function decodeReviewCursor(raw) {
+    if (typeof raw !== 'string') return null;
+    const match = /^(\d{1,15})_([a-f0-9]{24})$/i.exec(raw.trim());
+    if (!match) return null;
+    const ms = Number(match[1]);
+    if (!Number.isFinite(ms)) return null;
+    return { date: new Date(ms), id: new mongoose.Types.ObjectId(match[2]) };
+}
+
+// Aggregates rating stats across ALL reviews for a character so paginated pages still have full totals
+async function getCharacterReviewStats(characterId) {
+    const [row] = await ReviewModel.aggregate([
+        { $match: { character_id: characterId } },
+        {
+            $group: {
+                _id: null,
+                totalReviews: { $sum: 1 },
+                totalScore: { $sum: '$rating' },
+                playAgainCount: { $sum: { $cond: ['$playAgain', 1, 0] } },
+                recommendCount: { $sum: { $cond: ['$recommend', 1, 0] } },
+                r5: { $sum: { $cond: [{ $eq: ['$rating', 5] }, 1, 0] } },
+                r4: { $sum: { $cond: [{ $eq: ['$rating', 4] }, 1, 0] } },
+                r3: { $sum: { $cond: [{ $eq: ['$rating', 3] }, 1, 0] } },
+                r2: { $sum: { $cond: [{ $eq: ['$rating', 2] }, 1, 0] } },
+                r1: { $sum: { $cond: [{ $eq: ['$rating', 1] }, 1, 0] } }
+            }
+        }
+    ]);
+
+    if (!row || !row.totalReviews) {
+        return {
+            totalReviews: 0,
+            roundedAverage: 0,
+            dynamicRatings: [0, 0, 0, 0, 0],
+            playAgainPercent: 0,
+            recommendPercent: 0
+        };
+    }
+
+    const total = row.totalReviews;
+    return {
+        totalReviews: total,
+        roundedAverage: Math.round((row.totalScore / total) * 10) / 10,
+        dynamicRatings: [row.r5 || 0, row.r4 || 0, row.r3 || 0, row.r2 || 0, row.r1 || 0],
+        playAgainPercent: Math.round((row.playAgainCount / total) * 100),
+        recommendPercent: Math.round((row.recommendCount / total) * 100)
+    };
+}
+
 // Shapes a review for API responses. Never exposes hashes or vote lists.
-const toPublicReview = (review, userId) => {
+// Accepts either full vote arrays or precomputed `upvotes`/`downvotes` counts (with `knownVote`).
+const toPublicReview = (review, userId, knownVote) => {
     const upvotedBy = Array.isArray(review.upvotedBy) ? review.upvotedBy : [];
     const downvotedBy = Array.isArray(review.downvotedBy) ? review.downvotedBy : [];
 
     let isOwner = false;
     let userVote = null;
     if (userId) {
-        isOwner = review.hash_user === characterUserHash(userId, review.character_id);
-        const myVote = voteHash(userId, review._id);
-        if (upvotedBy.includes(myVote)) userVote = 'up';
-        else if (downvotedBy.includes(myVote)) userVote = 'down';
+        isOwner = isReviewOwner(review, userId);
+        if (knownVote !== undefined) {
+            userVote = knownVote;
+        } else {
+            const myVotes = allVoteHashes(userId, review._id);
+            if (myVotes.some((h) => upvotedBy.includes(h))) userVote = 'up';
+            else if (myVotes.some((h) => downvotedBy.includes(h))) userVote = 'down';
+        }
     }
 
     return {
@@ -31,43 +116,81 @@ const toPublicReview = (review, userId) => {
         rating: review.rating,
         comment: review.comment,
         date: review.date ? new Date(review.date).toISOString() : null,
+        editedAt: review.editedAt ? new Date(review.editedAt).toISOString() : null,
         playAgain: review.playAgain,
         recommend: review.recommend,
         contentType: review.contentType,
         isOwner,
-        upvotes: upvotedBy.length,
-        downvotes: downvotedBy.length,
+        upvotes: typeof review.upvotes === 'number' ? review.upvotes : upvotedBy.length,
+        downvotes: typeof review.downvotes === 'number' ? review.downvotes : downvotedBy.length,
         userVote
     };
 };
 
 // Loads a review the signed-in user owns, or sends the right error response and returns null
-async function loadOwnedReview(req, res) {
+async function loadOwnedReview(req, res, { lean = false, projection } = {}) {
     const { reviewId } = req.params;
     if (!isValidObjectId(reviewId)) {
         res.status(404).json({ error: 'Review not found.' });
         return null;
     }
 
-    const review = await ReviewModel.findById(reviewId);
+    let query = ReviewModel.findById(reviewId, projection);
+    if (lean) query = query.lean();
+    const review = await query;
     if (!review) {
         res.status(404).json({ error: 'Review not found.' });
         return null;
     }
 
-    if (review.hash_user !== characterUserHash(req.userId, review.character_id)) {
+    if (!isReviewOwner(review, req.userId)) {
         res.status(403).json({ error: 'You can only change your own reviews.' });
         return null;
     }
     return review;
 }
 
-// The signed-in user's own reviews (profile page)
+// The signed-in user's own reviews (profile page), cursor-paginated by _id desc
 router.get('/user', requireSignedIn, async (req, res) => {
-    const reviews = await ReviewModel.find({ global_user_hash: globalUserHash(req.userId) })
-        .sort({ _id: -1 })
-        .lean();
-    res.json(reviews.map(r => toPublicReview(r, req.userId)));
+    const limit = parseLimit(req.query.limit, DEFAULT_USER_REVIEWS_LIMIT);
+    const rawCursor = req.query.cursor;
+    if (rawCursor !== undefined && !isValidObjectId(String(rawCursor))) {
+        return res.status(400).json({ error: 'Invalid cursor.' });
+    }
+
+    const baseFilter = { global_user_hash: { $in: allGlobalUserHashes(req.userId) } };
+    const pageFilter = rawCursor
+        ? { ...baseFilter, _id: { $lt: new mongoose.Types.ObjectId(String(rawCursor)) } }
+        : baseFilter;
+
+    const [rows, totalCount] = await Promise.all([
+        ReviewModel.find(pageFilter, PUBLIC_REVIEW_PROJECTION)
+            .sort({ _id: -1 })
+            .limit(limit + 1)
+            .lean(),
+        rawCursor ? Promise.resolve(undefined) : ReviewModel.countDocuments(baseFilter)
+    ]);
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore ? String(pageRows[pageRows.length - 1]._id) : null;
+
+    res.json({
+        reviews: pageRows.map((r) => toPublicReview(r, req.userId)),
+        ...(totalCount !== undefined ? { totalCount } : {}),
+        nextCursor,
+        hasMore
+    });
+});
+
+// Character rating summary across all reviews (for clients that want stats independently)
+router.get('/:characterId/stats', async (req, res) => {
+    const { characterId } = req.params;
+    if (!isValidCharacterId(characterId)) {
+        return res.status(400).json({ error: 'Invalid character ID.' });
+    }
+    const stats = await getCharacterReviewStats(characterId.trim());
+    res.json(stats);
 });
 
 // The signed-in user's own review for a single character (DB-only, used to recover edit mode on refresh)
@@ -77,25 +200,96 @@ router.get('/:characterId/mine', requireSignedIn, async (req, res) => {
         return res.status(400).json({ error: 'Invalid character ID.' });
     }
     const cleanCharacterId = characterId.trim();
-    const review = await ReviewModel.findOne({
-        hash_user: characterUserHash(req.userId, cleanCharacterId)
-    }).lean();
+    const review = await ReviewModel.findOne(
+        { hash_user: { $in: allCharacterUserHashes(req.userId, cleanCharacterId) } },
+        PUBLIC_REVIEW_PROJECTION
+    ).lean();
     res.json({ review: review ? toPublicReview(review, req.userId) : null });
 });
 
-// All reviews for a character (public; ownership and votes are filled in when signed in)
+// Cursor-paginated reviews for a character (public; ownership and votes are filled in when signed in).
+// Page 1 (no cursor) also includes aggregate stats and `hasOwnReview` in the same round-trip.
 router.get('/:characterId/reviews', async (req, res) => {
     const { characterId } = req.params;
     if (!isValidCharacterId(characterId)) {
         return res.status(400).json({ error: 'Invalid character ID.' });
     }
     const cleanCharacterId = characterId.trim();
+    const limit = parseLimit(req.query.limit, DEFAULT_REVIEWS_LIMIT);
+
+    let cursor = null;
+    if (req.query.cursor !== undefined && String(req.query.cursor).trim() !== '') {
+        cursor = decodeReviewCursor(String(req.query.cursor));
+        if (!cursor) {
+            return res.status(400).json({ error: 'Invalid cursor.' });
+        }
+    }
+
+    const matchStage = cursor
+        ? {
+              character_id: cleanCharacterId,
+              $or: [{ date: { $lt: cursor.date } }, { date: cursor.date, _id: { $lt: cursor.id } }]
+          }
+        : { character_id: cleanCharacterId };
+
     const { userId } = getAuth(req);
-    const reviews = await ReviewModel.find({ character_id: cleanCharacterId }).sort({ date: -1 }).lean();
-    res.json({ reviews: reviews.map(r => toPublicReview(r, userId)) });
+    const isFirstPage = !cursor;
+
+    const [rows, stats, ownExists] = await Promise.all([
+        ReviewModel.aggregate([
+            { $match: matchStage },
+            { $sort: { date: -1, _id: -1 } },
+            { $limit: limit + 1 },
+            {
+                $project: {
+                    character_id: 1,
+                    character_name: 1,
+                    server: 1,
+                    rating: 1,
+                    comment: 1,
+                    date: 1,
+                    editedAt: 1,
+                    playAgain: 1,
+                    recommend: 1,
+                    contentType: 1,
+                    hash_user: 1,
+                    upvotes: { $size: { $ifNull: ['$upvotedBy', []] } },
+                    downvotes: { $size: { $ifNull: ['$downvotedBy', []] } }
+                }
+            }
+        ]),
+        isFirstPage ? getCharacterReviewStats(cleanCharacterId) : Promise.resolve(undefined),
+        isFirstPage && userId
+            ? ReviewModel.exists({ hash_user: { $in: allCharacterUserHashes(userId, cleanCharacterId) } })
+            : Promise.resolve(undefined)
+    ]);
+
+    const hasMore = rows.length > limit;
+    const reviews = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore ? encodeReviewCursor(reviews[reviews.length - 1]) : null;
+
+    const votes = new Map();
+    if (userId && reviews.length > 0) {
+        const pageIds = reviews.map((r) => r._id);
+        const myHashes = reviews.flatMap((r) => allVoteHashes(userId, r._id));
+        const [upDocs, downDocs] = await Promise.all([
+            ReviewModel.find({ _id: { $in: pageIds }, upvotedBy: { $in: myHashes } }, '_id').lean(),
+            ReviewModel.find({ _id: { $in: pageIds }, downvotedBy: { $in: myHashes } }, '_id').lean()
+        ]);
+        for (const d of upDocs) votes.set(String(d._id), 'up');
+        for (const d of downDocs) votes.set(String(d._id), 'down');
+    }
+
+    res.json({
+        reviews: reviews.map((r) => toPublicReview(r, userId, userId ? votes.get(String(r._id)) || null : undefined)),
+        nextCursor,
+        hasMore,
+        ...(stats ? { stats } : {}),
+        ...(isFirstPage ? { hasOwnReview: Boolean(ownExists) } : {})
+    });
 });
 
-router.post('/', requireSignedIn, writeLimiter, async (req, res) => {
+router.post('/', writeLimiter, requireSignedIn, async (req, res) => {
     const { characterId } = req.body || {};
     if (!isValidCharacterId(characterId)) {
         return res.status(400).json({ error: 'Invalid character ID.' });
@@ -109,7 +303,7 @@ router.post('/', requireSignedIn, writeLimiter, async (req, res) => {
     const cleanCharacterId = String(characterId).trim();
     const hashUser = characterUserHash(req.userId, cleanCharacterId);
 
-    if (await ReviewModel.exists({ hash_user: hashUser })) {
+    if (await ReviewModel.exists({ hash_user: { $in: allCharacterUserHashes(req.userId, cleanCharacterId) } })) {
         return res.status(409).json({ error: 'You have already reviewed this character.' });
     }
 
@@ -120,9 +314,10 @@ router.post('/', requireSignedIn, writeLimiter, async (req, res) => {
         await ReviewModel.create({
             hash_user: hashUser,
             global_user_hash: globalUserHash(req.userId),
+            hashVersion: CURRENT_HASH_VERSION,
             character_id: cleanCharacterId,
             character_name: character.name,
-            server: character.server || character.world || 'Unknown',
+            server: character.server || 'Unknown',
             ...parsed.value
         });
     } catch (error) {
@@ -134,29 +329,54 @@ router.post('/', requireSignedIn, writeLimiter, async (req, res) => {
     res.status(201).json({ message: 'Review submitted successfully.' });
 });
 
-router.put('/:reviewId', requireSignedIn, writeLimiter, async (req, res) => {
+router.put('/:reviewId', writeLimiter, requireSignedIn, async (req, res) => {
     const parsed = parseReviewFields(req.body);
     if (parsed.error) {
         return res.status(400).json({ error: parsed.error });
     }
 
-    const review = await loadOwnedReview(req, res);
+    const review = await loadOwnedReview(req, res, {
+        projection:
+            '_id character_id hash_user global_user_hash hashVersion rating comment playAgain recommend contentType date editedAt upvotedBy downvotedBy voteCount'
+    });
     if (!review) return;
 
-    Object.assign(review, parsed.value, { date: new Date() });
+    // Lazily upgrade legacy v1 review hashes to v2 HMAC-SHA256 on edit
+    if (review.hashVersion !== CURRENT_HASH_VERSION) {
+        review.hash_user = characterUserHash(req.userId, review.character_id);
+        review.global_user_hash = globalUserHash(req.userId);
+        review.hashVersion = CURRENT_HASH_VERSION;
+    }
+
+    // Preserve original `date` so editing doesn't reorder the feed, track `editedAt`,
+    // and reset votes so past votes on a rewritten review do not carry over.
+    const editedAt = new Date();
+    Object.assign(review, parsed.value, {
+        editedAt,
+        upvotedBy: [],
+        downvotedBy: [],
+        voteCount: 0
+    });
     await review.save();
-    res.json({ message: 'Review updated successfully.' });
+    // Clear UserVote lookup entries alongside the vote reset
+    if (mongoose.connection.readyState === 1) {
+        await UserVoteModel.deleteMany({ reviewId: review._id }).catch(() => {});
+    }
+    res.json({ message: 'Review updated successfully.', editedAt: editedAt.toISOString() });
 });
 
-router.delete('/:reviewId', requireSignedIn, writeLimiter, async (req, res) => {
-    const review = await loadOwnedReview(req, res);
+router.delete('/:reviewId', writeLimiter, requireSignedIn, async (req, res) => {
+    const review = await loadOwnedReview(req, res, {
+        lean: true,
+        projection: '_id character_id hash_user'
+    });
     if (!review) return;
 
     await deleteReviewsByIds([review._id]);
     res.json({ message: 'Review deleted.' });
 });
 
-router.patch('/:reviewId/vote', requireSignedIn, voteLimiter, async (req, res) => {
+router.patch('/:reviewId/vote', voteLimiter, requireSignedIn, async (req, res) => {
     const { reviewId } = req.params;
     const { voteType } = req.body || {};
 
@@ -167,22 +387,29 @@ router.patch('/:reviewId/vote', requireSignedIn, voteLimiter, async (req, res) =
         return res.status(400).json({ error: 'voteType must be "up", "down" or null.' });
     }
 
-    const review = await ReviewModel.findById(reviewId);
+    const review = await ReviewModel.findById(reviewId, '_id character_id hash_user').lean();
     if (!review) {
         return res.status(404).json({ error: 'Review not found.' });
     }
 
-    if (review.hash_user === characterUserHash(req.userId, review.character_id)) {
+    if (isReviewOwner(review, req.userId)) {
         return res.status(403).json({ error: 'You cannot vote on your own review.' });
     }
 
+    // Always strip any legacy v1 + current v2 hashes before inserting the current v2 hash
     const myVote = voteHash(req.userId, review._id);
-    const nextUp = voteType === 'up'
-        ? { $setUnion: [{ $ifNull: ['$upvotedBy', []] }, [myVote]] }
-        : { $filter: { input: { $ifNull: ['$upvotedBy', []] }, cond: { $ne: ['$$this', myVote] } } };
-    const nextDown = voteType === 'down'
-        ? { $setUnion: [{ $ifNull: ['$downvotedBy', []] }, [myVote]] }
-        : { $filter: { input: { $ifNull: ['$downvotedBy', []] }, cond: { $ne: ['$$this', myVote] } } };
+    const allMyVotes = allVoteHashes(req.userId, review._id);
+    const stripMyVotes = (field) => ({
+        $filter: {
+            input: { $ifNull: [field, []] },
+            cond: { $not: { $in: ['$$this', allMyVotes] } }
+        }
+    });
+
+    const nextUp =
+        voteType === 'up' ? { $setUnion: [stripMyVotes('$upvotedBy'), [myVote]] } : stripMyVotes('$upvotedBy');
+    const nextDown =
+        voteType === 'down' ? { $setUnion: [stripMyVotes('$downvotedBy'), [myVote]] } : stripMyVotes('$downvotedBy');
 
     const updated = await ReviewModel.findByIdAndUpdate(
         reviewId,
@@ -190,10 +417,23 @@ router.patch('/:reviewId/vote', requireSignedIn, voteLimiter, async (req, res) =
             { $set: { upvotedBy: nextUp, downvotedBy: nextDown } },
             { $set: { voteCount: { $add: [{ $size: '$upvotedBy' }, { $size: '$downvotedBy' }] } } }
         ],
-        { new: true, updatePipeline: true }
+        { returnDocument: 'after', updatePipeline: true, projection: 'upvotedBy downvotedBy', lean: true }
     );
     if (!updated) {
         return res.status(404).json({ error: 'Review not found.' });
+    }
+    // Keep the O(K) UserVote index in sync so account deletion doesn't require scanning every review
+    if (mongoose.connection.readyState === 1) {
+        const voterHashes = allGlobalUserHashes(req.userId);
+        if (voteType === null) {
+            await UserVoteModel.deleteMany({ voterHash: { $in: voterHashes }, reviewId: review._id }).catch(() => {});
+        } else {
+            await UserVoteModel.updateOne(
+                { voterHash: globalUserHash(req.userId), reviewId: review._id },
+                { $setOnInsert: { voterHash: globalUserHash(req.userId), reviewId: review._id } },
+                { upsert: true }
+            ).catch(() => {});
+        }
     }
     res.json({
         message: 'Vote updated.',

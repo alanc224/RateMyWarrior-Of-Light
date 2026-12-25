@@ -8,17 +8,25 @@ export interface CharacterSummary {
   portrait: string;
 }
 
+// Shapes in use today:
+// - stored characters from the server: { _id, name, server, portrait }
+// - search suggestions / router state: { id, name, server, portrait? }
+// - search results (PlayerInfo): { id, characterName, serverName, portrait? }
 interface RawCharacter {
   id?: string | number;
-  _id?: string;
-  character_id?: string;
+  _id?: string | number;
   name?: string;
   characterName?: string;
-  character_name?: string;
   server?: string;
   serverName?: string;
-  world?: string;
   portrait?: string;
+}
+
+// Lodestone character IDs: positive integers up to 12 digits (matches server validation)
+const CHARACTER_ID_RE = /^[1-9]\d{0,11}$/;
+
+export function isValidCharacterId(id: unknown): id is string {
+  return typeof id === 'string' && CHARACTER_ID_RE.test(id);
 }
 
 // Accepts search results, database records or router state and returns one consistent shape
@@ -26,15 +34,21 @@ export function normalizeCharacter(raw: unknown, fallbackId?: string): Character
   if (!raw || typeof raw !== 'object') return null;
   const c = raw as RawCharacter;
 
-  const id = String(c.id ?? c._id ?? c.character_id ?? fallbackId ?? '');
-  const name = c.name || c.characterName || c.character_name || '';
+  const id = String(c.id ?? c._id ?? fallbackId ?? '');
+  const name =
+    (typeof c.name === 'string' && c.name) ||
+    (typeof c.characterName === 'string' && c.characterName) ||
+    '';
   if (!id || !name) return null;
 
   return {
     id,
     name,
-    server: c.server || c.serverName || c.world || 'Unknown Server',
-    portrait: c.portrait || '',
+    server:
+      (typeof c.server === 'string' && c.server) ||
+      (typeof c.serverName === 'string' && c.serverName) ||
+      'Unknown Server',
+    portrait: typeof c.portrait === 'string' ? c.portrait : '',
   };
 }
 

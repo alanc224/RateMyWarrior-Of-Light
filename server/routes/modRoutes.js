@@ -2,18 +2,34 @@ const express = require('express');
 const router = express.Router();
 const { clerkClient } = require('@clerk/express');
 const ReportModel = require('../models/report');
+const ReviewModel = require('../models/reviews');
 const BlockedEmail = require('../models/blockedEmail');
 const UserModel = require('../models/users');
 const { isValidClerkUserId, isValidObjectId } = require('../utils/validation');
-const { deleteReviewsByIds, removeAllActivityForUser } = require('../services/reviews');
+const { normalizeEmail } = require('../utils/email');
+const {
+    deleteReviewsByIds,
+    removeAllActivityForUser,
+    getUsernamesByGlobalHashes,
+    noteUsername,
+    forgetUsername
+} = require('../services/reviews');
 const { listClerkUsers, usernameFor } = require('../services/clerk');
-const { markUserBanned, markUserUnbanned, invalidateRoleCache } = require('../middleware/auth');
+const {
+    markUserBanned,
+    markUserUnbanned,
+    markUserDeleted,
+    invalidateRoleCache,
+    isClerkNotFound
+} = require('../middleware/auth');
 
 // Every route here is mounted behind requireRole('mod', 'admin'), which sets req.userId and req.userRole
 
 const ASSIGNABLE_ROLES = ['user', 'mod'];
 const DEFAULT_USER_LIMIT = 50;
 const MAX_USER_LIMIT = 100;
+const MAX_REPORTS_LIMIT = 200;
+const REPORT_LIST_PROJECTION = '_id reviewId reason characterName server reviewContent reporterUsername timestamp';
 
 const requireAdmin = (req, res, next) => {
     if (req.userRole !== 'admin') {
@@ -32,21 +48,54 @@ const validateTargetUser = (req, res, next) => {
     next();
 };
 
+function primaryEmailFor(user) {
+    const emails = Array.isArray(user?.emailAddresses) ? user.emailAddresses : [];
+    const primary = emails.find((e) => e.id && e.id === user.primaryEmailAddressId) || emails[0];
+    return primary?.emailAddress || 'N/A';
+}
+
+async function getTargetClerkUser(id, res) {
+    try {
+        return await clerkClient.users.getUser(id);
+    } catch (error) {
+        if (isClerkNotFound(error)) {
+            res.status(404).json({ error: 'User not found.' });
+            return null;
+        }
+        throw error;
+    }
+}
+
 router.get('/users', async (req, res) => {
     const rawLimit = Number.parseInt(String(req.query.limit ?? DEFAULT_USER_LIMIT), 10);
     const rawOffset = Number.parseInt(String(req.query.offset ?? 0), 10);
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, MAX_USER_LIMIT) : DEFAULT_USER_LIMIT;
     const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
     const query = typeof req.query.query === 'string' ? req.query.query.trim().slice(0, 100) : '';
+    const isAdmin = req.userRole === 'admin';
+
+    // Clerk's `query` also matches email addresses; moderators may not look accounts up by email
+    if (!isAdmin && query.includes('@')) {
+        return res.status(400).json({ error: 'Only administrators can search by email address.' });
+    }
 
     const { users, totalCount } = await listClerkUsers({ limit, offset, query });
-    const isAdmin = req.userRole === 'admin';
+    // For moderators, only return rows that matched on public profile fields (not on a private email)
+    const lowered = query.toLowerCase();
+    const visibleUsers =
+        isAdmin || !lowered
+            ? users
+            : users.filter((u) =>
+                  [u.id, u.username, u.firstName, u.lastName, usernameFor(u)].some(
+                      (v) => typeof v === 'string' && v.toLowerCase().includes(lowered)
+                  )
+              );
     res.json({
-        users: users.map(u => ({
+        users: visibleUsers.map((u) => ({
             id: u.id,
             username: usernameFor(u),
             // Email addresses are only shown to administrators
-            ...(isAdmin && { email: u.emailAddresses[0]?.emailAddress || 'N/A' }),
+            ...(isAdmin && { email: primaryEmailFor(u) }),
             role: u.publicMetadata?.role || 'user',
             status: u.banned ? 'banned' : 'active'
         })),
@@ -58,9 +107,10 @@ router.get('/users', async (req, res) => {
 
 router.patch('/users/:id/toggle-ban', validateTargetUser, async (req, res) => {
     const { id } = req.params;
-    const targetUser = await clerkClient.users.getUser(id);
-    const targetRole = targetUser.publicMetadata?.role || 'user';
+    const targetUser = await getTargetClerkUser(id, res);
+    if (!targetUser) return;
 
+    const targetRole = targetUser.publicMetadata?.role || 'user';
     if (targetRole === 'admin') {
         return res.status(403).json({ error: 'Administrators cannot be banned.' });
     }
@@ -68,16 +118,34 @@ router.patch('/users/:id/toggle-ban', validateTargetUser, async (req, res) => {
         return res.status(403).json({ error: 'Moderators cannot ban other staff members.' });
     }
 
-    if (targetUser.banned) {
+    const nextBanned = typeof req.body?.banned === 'boolean' ? req.body.banned : !targetUser.banned;
+    // Explicit desired state makes concurrent moderator clicks idempotent instead of cancelling out
+    if (nextBanned === Boolean(targetUser.banned)) {
+        return res.json({
+            message: nextBanned ? 'User is already banned.' : 'User is already active.',
+            status: nextBanned ? 'banned' : 'active'
+        });
+    }
+    if (nextBanned) {
+        await clerkClient.users.banUser(id);
+        markUserBanned(id);
+    } else {
         await clerkClient.users.unbanUser(id);
         markUserUnbanned(id);
-        await UserModel.updateOne({ clerkId: id }, { $set: { banned: false } });
-        return res.json({ message: 'User unbanned.', status: 'active' });
     }
-    await clerkClient.users.banUser(id);
-    markUserBanned(id);
-    await UserModel.updateOne({ clerkId: id }, { $set: { banned: true } });
-    res.json({ message: 'User banned.', status: 'banned' });
+    await UserModel.updateOne(
+        { clerkId: id },
+        {
+            $set: { banned: nextBanned, username: usernameFor(targetUser) },
+            $setOnInsert: { clerkId: id }
+        },
+        { upsert: true }
+    );
+    noteUsername(id, usernameFor(targetUser));
+    res.json({
+        message: nextBanned ? 'User banned.' : 'User unbanned.',
+        status: nextBanned ? 'banned' : 'active'
+    });
 });
 
 router.patch('/users/:id/change-role', requireAdmin, validateTargetUser, async (req, res) => {
@@ -91,7 +159,9 @@ router.patch('/users/:id/change-role', requireAdmin, validateTargetUser, async (
         });
     }
 
-    const targetUser = await clerkClient.users.getUser(id);
+    const targetUser = await getTargetClerkUser(id, res);
+    if (!targetUser) return;
+
     if ((targetUser.publicMetadata?.role || 'user') === 'admin') {
         return res.status(403).json({ error: "Administrators' roles cannot be changed here." });
     }
@@ -106,15 +176,17 @@ router.patch('/users/:id/change-role', requireAdmin, validateTargetUser, async (
 
 router.delete('/users/:id', requireAdmin, validateTargetUser, async (req, res) => {
     const { id } = req.params;
-    const targetUser = await clerkClient.users.getUser(id);
+    const targetUser = await getTargetClerkUser(id, res);
+    if (!targetUser) return;
+
     if ((targetUser.publicMetadata?.role || 'user') === 'admin') {
         return res.status(403).json({ error: 'Administrators cannot be deleted.' });
     }
 
-    // Block every email on the account, remembering which ones were newly blocked
-    const emails = [...new Set(targetUser.emailAddresses
-        .map(e => e.emailAddress?.toLowerCase().trim())
-        .filter(Boolean))];
+    // Block every normalized email on the account so provider aliases (dots/+tags) can't re-register
+    const emails = [
+        ...new Set((targetUser.emailAddresses || []).map((e) => normalizeEmail(e.emailAddress)).filter(Boolean))
+    ];
     const newlyBlocked = [];
     for (const email of emails) {
         const result = await BlockedEmail.updateOne(
@@ -127,16 +199,19 @@ router.delete('/users/:id', requireAdmin, validateTargetUser, async (req, res) =
 
     try {
         await clerkClient.users.deleteUser(id);
-        markUserBanned(id);
+        markUserDeleted(id);
     } catch (deleteError) {
         // Undo the block so a failed deletion doesn't leave a live account with blocked emails
-        await BlockedEmail.deleteMany({ email: { $in: newlyBlocked } });
+        if (newlyBlocked.length > 0) {
+            await BlockedEmail.deleteMany({ email: { $in: newlyBlocked } }).catch(() => {});
+        }
         throw deleteError;
     }
 
     try {
         await removeAllActivityForUser(id);
         await UserModel.findOneAndDelete({ clerkId: id });
+        forgetUsername(id);
     } catch (cleanupError) {
         // The user.deleted webhook will retry this cleanup
         console.error('Cleanup after account deletion failed:', cleanupError.message);
@@ -146,8 +221,36 @@ router.delete('/users/:id', requireAdmin, validateTargetUser, async (req, res) =
 });
 
 router.get('/reports', async (req, res) => {
-    const reports = await ReportModel.find().sort({ timestamp: -1 }).lean();
-    res.json(reports);
+    const [reports, totalCount] = await Promise.all([
+        ReportModel.find({}, REPORT_LIST_PROJECTION).sort({ timestamp: -1 }).limit(MAX_REPORTS_LIMIT).lean(),
+        ReportModel.countDocuments()
+    ]);
+
+    // Show moderators the review's current text and resolve its author in memory (never persisted)
+    const reviewIds = [...new Set(reports.map((r) => String(r.reviewId)))];
+    const reviews = reviewIds.length
+        ? await ReviewModel.find({ _id: { $in: reviewIds } }, '_id global_user_hash comment').lean()
+        : [];
+    const reviewsById = new Map(reviews.map((r) => [String(r._id), r]));
+    const usernames = await getUsernamesByGlobalHashes(reviews.map((r) => r.global_user_hash));
+
+    res.json({
+        reports: reports.map((r) => {
+            const review = reviewsById.get(String(r.reviewId));
+            return {
+                _id: r._id,
+                reviewId: r.reviewId,
+                reason: r.reason,
+                characterName: r.characterName,
+                server: r.server,
+                reviewContent: review?.comment ?? r.reviewContent,
+                reviewOwnerUsername: (review && usernames.get(review.global_user_hash)) || 'Unknown author',
+                reporterUsername: r.reporterUsername,
+                timestamp: r.timestamp
+            };
+        }),
+        totalCount
+    });
 });
 
 router.post('/reports/:reportId', async (req, res) => {
@@ -161,7 +264,7 @@ router.post('/reports/:reportId', async (req, res) => {
         return res.status(400).json({ error: 'action must be "keep" or "delete".' });
     }
 
-    const report = await ReportModel.findById(reportId);
+    const report = await ReportModel.findById(reportId, 'reviewId').lean();
     if (!report) {
         return res.status(404).json({ error: 'Report not found.' });
     }
@@ -170,7 +273,8 @@ router.post('/reports/:reportId', async (req, res) => {
         // Removes the review and every report about it
         await deleteReviewsByIds([report.reviewId]);
     } else {
-        await ReportModel.findByIdAndDelete(reportId);
+        // Keeping the review dismisses every open report about it
+        await ReportModel.deleteMany({ reviewId: report.reviewId });
     }
     res.json({ message: 'Action processed.', reviewId: report.reviewId });
 });

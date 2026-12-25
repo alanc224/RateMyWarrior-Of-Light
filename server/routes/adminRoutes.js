@@ -9,19 +9,35 @@ const { flushStats, getPendingStats } = require('../services/searchCache');
 
 // Every route here is mounted behind requireRole('admin')
 
+// Clerk's user count changes slowly; cache it so dashboard refreshes don't spend Clerk API quota
+const USER_COUNT_CACHE_MS = 60 * 1000;
+let cachedUserCount = null;
+let cachedUserCountAt = 0;
+
+async function getUserCount() {
+    if (cachedUserCount !== null && Date.now() - cachedUserCountAt < USER_COUNT_CACHE_MS) {
+        return cachedUserCount;
+    }
+    cachedUserCount = await clerkClient.users.getCount();
+    cachedUserCountAt = Date.now();
+    return cachedUserCount;
+}
+
 router.get('/stats', async (req, res) => {
     await flushStats();
-    const persisted = (await StatsModel.findOne({}).lean()) || { totalLookups: 0, cacheHits: 0 };
-    const pending = getPendingStats();
-    const totalLookups = (persisted.totalLookups || 0) + pending.totalLookups;
-    const cacheHits = (persisted.cacheHits || 0) + pending.cacheHits;
 
-    const [userCount, openReports, totalReviews, apiGateStatus] = await Promise.all([
-        clerkClient.users.getCount(),
+    const [persistedStats, userCount, openReports, totalReviews, apiGateStatus] = await Promise.all([
+        StatsModel.findOne({}).lean(),
+        getUserCount(),
         ReportModel.countDocuments(),
         ReviewModel.countDocuments(),
         checkProxyHealth()
     ]);
+
+    const persisted = persistedStats || { totalLookups: 0, cacheHits: 0 };
+    const pending = getPendingStats();
+    const totalLookups = (persisted.totalLookups || 0) + pending.totalLookups;
+    const cacheHits = (persisted.cacheHits || 0) + pending.cacheHits;
 
     res.json({
         totalUsers: userCount,

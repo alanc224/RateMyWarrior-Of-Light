@@ -1,5 +1,5 @@
 interface FeedbackBannerProps {
-  type: 'success' | 'error';
+  type: 'success' | 'error' | 'info';
   text: string;
   onDismiss: () => void;
 }

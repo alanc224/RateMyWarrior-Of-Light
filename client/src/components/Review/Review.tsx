@@ -1,23 +1,17 @@
-import { useEffect, useState } from 'react';
+import { memo, useState } from 'react';
 import './Review.css';
 import { voteOnReview } from '../../services/api';
 import { useApiToken } from '../../hooks/useApiToken';
+import { logger } from '../../utils/logger';
+import type { ReviewItem, ReviewVoteState, VoteType } from '../../types/review';
 
 interface ReviewProps {
-  reviewId: string;
-  rating: number;
-  comment: string;
-  date: string;
-  playAgain: boolean;
-  recommend: boolean;
-  contentType: string;
-  isOwner: boolean;
-  onDelete: () => void;
-  onEdit: () => void;
-  onReport: () => void;
-  initialUpvotes?: number;
-  initialDownvotes?: number;
-  initialUserVote?: 'up' | 'down' | null;
+  review: ReviewItem;
+  onDelete: (reviewId: string) => void;
+  onEdit: (reviewId: string) => void;
+  onReport: (reviewId: string) => void;
+  // Vote tallies live in the parent's review list so refetches (e.g. after sign-in) stay in sync
+  onVoteChange: (reviewId: string, vote: ReviewVoteState) => void;
 }
 
 function getScoreClass(score: number): string {
@@ -26,51 +20,36 @@ function getScoreClass(score: number): string {
   return 'review-score--high';
 }
 
-const Review = ({
-  reviewId,
-  rating,
-  comment,
-  date,
-  playAgain,
-  recommend,
-  contentType,
-  isOwner,
-  onDelete,
-  onEdit,
-  onReport,
-  initialUpvotes = 0,
-  initialDownvotes = 0,
-  initialUserVote = null,
-}: ReviewProps) => {
+const Review = ({ review, onDelete, onEdit, onReport, onVoteChange }: ReviewProps) => {
+  const {
+    id: reviewId,
+    rating,
+    comment,
+    date,
+    editedAt,
+    playAgain,
+    recommend,
+    contentType,
+    isOwner,
+    upvotes,
+    downvotes,
+    userVote,
+  } = review;
   const { isSignedIn, requireApiToken } = useApiToken();
-  const [userVote, setUserVote] = useState<'up' | 'down' | null>(initialUserVote);
-  const [upvotes, setUpvotes] = useState(initialUpvotes);
-  const [downvotes, setDownvotes] = useState(initialDownvotes);
   const [isVoting, setIsVoting] = useState(false);
   const [voteFeedback, setVoteFeedback] = useState<string | null>(null);
 
-  useEffect(() => {
-    setUserVote(initialUserVote);
-    setUpvotes(initialUpvotes);
-    setDownvotes(initialDownvotes);
-  }, [initialUserVote, initialUpvotes, initialDownvotes]);
-
-  const handleVote = async (type: 'up' | 'down') => {
+  const handleVote = async (type: VoteType) => {
     if (!isSignedIn) {
       setVoteFeedback('Please sign in to vote on reviews.');
-      return;
-    }
-
-    if (isOwner) {
-      setVoteFeedback('You cannot vote on your own review.');
       return;
     }
 
     if (isVoting) return;
     setVoteFeedback(null);
 
-    const previous = { userVote, upvotes, downvotes };
-    const newVote: 'up' | 'down' | null = userVote === type ? null : type;
+    const previous: ReviewVoteState = { userVote, upvotes, downvotes };
+    const newVote: VoteType | null = userVote === type ? null : type;
 
     // Optimistic update, rolled back if the server rejects the vote
     let nextUp = upvotes;
@@ -79,23 +58,18 @@ const Review = ({
     if (userVote === 'down') nextDown--;
     if (newVote === 'up') nextUp++;
     if (newVote === 'down') nextDown++;
-    setUserVote(newVote);
-    setUpvotes(nextUp);
-    setDownvotes(nextDown);
+    onVoteChange(reviewId, { userVote: newVote, upvotes: nextUp, downvotes: nextDown });
     setIsVoting(true);
 
     try {
       const token = await requireApiToken();
       const data = await voteOnReview(reviewId, newVote, token);
       if (data) {
-        setUpvotes(data.upvotes);
-        setDownvotes(data.downvotes);
+        onVoteChange(reviewId, data);
       }
     } catch (error) {
-      console.error('Voting error:', error);
-      setUserVote(previous.userVote);
-      setUpvotes(previous.upvotes);
-      setDownvotes(previous.downvotes);
+      logger.error('Voting error:', error);
+      onVoteChange(reviewId, previous);
       setVoteFeedback(error instanceof Error ? error.message : 'Failed to record your vote.');
     } finally {
       setIsVoting(false);
@@ -139,7 +113,6 @@ const Review = ({
               onClick={() => handleVote('up')}
               aria-label={`Upvote review (${upvotes})`}
               aria-pressed={userVote === 'up'}
-              style={isOwner ? { opacity: 0.25, cursor: 'not-allowed' } : {}}
               title={isOwner ? 'You cannot vote on your own review' : ''}
               disabled={isOwner}
             >
@@ -165,7 +138,6 @@ const Review = ({
               onClick={() => handleVote('down')}
               aria-label={`Downvote review (${downvotes})`}
               aria-pressed={userVote === 'down'}
-              style={isOwner ? { opacity: 0.25, cursor: 'not-allowed' } : {}}
               title={isOwner ? 'You cannot vote on your own review' : ''}
               disabled={isOwner}
             >
@@ -189,15 +161,27 @@ const Review = ({
           <div className="review-actions-container">
             {isOwner ? (
               <>
-                <button type="button" onClick={onEdit} className="review-action-btn edit">
+                <button
+                  type="button"
+                  onClick={() => onEdit(reviewId)}
+                  className="review-action-btn edit"
+                >
                   Edit
                 </button>
-                <button type="button" onClick={onDelete} className="review-action-btn delete">
+                <button
+                  type="button"
+                  onClick={() => onDelete(reviewId)}
+                  className="review-action-btn delete"
+                >
                   Delete
                 </button>
               </>
             ) : (
-              <button type="button" onClick={onReport} className="review-action-btn report">
+              <button
+                type="button"
+                onClick={() => onReport(reviewId)}
+                className="review-action-btn report"
+              >
                 Report
               </button>
             )}
@@ -205,9 +189,12 @@ const Review = ({
         </div>
       </div>
 
-      <div className="review-date">{date}</div>
+      <div className="review-date">
+        <span>{date}</span>
+        {editedAt && <span className="review-edited-tag">(edited {editedAt})</span>}
+      </div>
     </article>
   );
 };
 
-export default Review;
+export default memo(Review);

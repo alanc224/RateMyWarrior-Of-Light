@@ -1,0 +1,32 @@
+import { QueryClient } from '@tanstack/react-query';
+import { ApiError } from './services/http';
+
+export const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 60 * 1000,
+      gcTime: 5 * 60 * 1000,
+      refetchOnWindowFocus: false,
+      retry(failureCount, error) {
+        // Never retry client errors (4xx) or rate-limit/busy responses
+        if (
+          error instanceof ApiError &&
+          (error.status < 500 || error.status === 503 || error.status === 429)
+        ) {
+          return false;
+        }
+        return failureCount < 1;
+      },
+    },
+  },
+});
+
+export const queryKeys = {
+  search: (world: string, query: string, page: number) =>
+    ['search', world.toLowerCase(), query.toLowerCase(), page] as const,
+  character: (id: string) => ['character', id] as const,
+  reviews: (id: string, signedIn?: boolean) =>
+    signedIn === undefined ? (['reviews', id] as const) : (['reviews', id, signedIn] as const),
+  userReviews: () => ['userReviews'] as const,
+  adminStats: () => ['adminStats'] as const,
+};

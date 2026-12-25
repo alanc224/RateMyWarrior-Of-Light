@@ -2,11 +2,3 @@
 .venv/
 server/node_modules/
 server/.env
-
-# Test files
-server/test/
-client/src/test/
-*.test.js
-*.test.ts
-*.test.tsx
-*_test.go

@@ -1,12 +1,15 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation, useParams } from 'react-router-dom';
 import { useClerk } from '@clerk/clerk-react';
+import { useQueryClient } from '@tanstack/react-query';
 import RatingScale from '../../components/RatingComponents/RatingScale/RatingScale';
 import RatingYesNo from '../../components/RatingComponents/RatingYesNo/RatingYesNo';
+import FeedbackBanner from '../../components/FeedbackBanner/FeedbackBanner';
 import './RatingPage.css';
 import { normalizeCharacter } from '../../utils/character';
 import type { CharacterSummary } from '../../utils/character';
-import type { ReviewItem } from '../DetailedPage/DetailedPage';
+import type { ReviewItem } from '../../types/review';
+import { readRatingPageState } from '../../types/navigation';
 import { CONTENT_TYPES, MAX_REVIEW_LENGTH } from '../../constants/reviews';
 import {
   fetchCharacter,
@@ -14,27 +17,27 @@ import {
   createReview,
   updateReview,
 } from '../../services/api';
-import type { ApiReview } from '../../services/api';
 import { ApiError, isAbortError } from '../../services/http';
 import { useApiToken } from '../../hooks/useApiToken';
+import { useDocumentTitle } from '../../hooks/useDocumentTitle';
+import { logger } from '../../utils/logger';
+import { queryKeys } from '../../queryClient';
 
 type EditableReview = Pick<ReviewItem, 'id' | 'rating' | 'comment' | 'playAgain' | 'recommend'> & {
   contentType?: string;
 };
 
-interface RatingPageState {
-  character?: unknown;
-  editReviewData?: ReviewItem;
-}
+const SIGN_IN_REQUIRED_MESSAGE = 'You must be logged in to submit a rating.';
 
 const RatingPage = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const location = useLocation();
+  const queryClient = useQueryClient();
   const { isSignedIn, isLoaded, getApiToken, requireApiToken } = useApiToken();
   const { openSignIn } = useClerk();
 
-  const routerState = (location.state ?? {}) as RatingPageState;
+  const routerState = readRatingPageState(location.state);
   const passedEditReview = routerState.editReviewData ?? null;
 
   const [editReview, setEditReview] = useState<EditableReview | null>(passedEditReview);
@@ -42,7 +45,10 @@ const RatingPage = () => {
 
   const [character, setCharacter] = useState<CharacterSummary | null>(() => {
     const passed = normalizeCharacter(routerState.character ?? location.state);
-    return passed && passed.id === id ? passed : null;
+    if (passed && passed.id === id) return passed;
+    return id
+      ? (queryClient.getQueryData<CharacterSummary | null>(queryKeys.character(id)) ?? null)
+      : null;
   });
 
   const [rating, setRating] = useState(passedEditReview ? passedEditReview.rating : 0);
@@ -53,13 +59,20 @@ const RatingPage = () => {
     passedEditReview ? (passedEditReview.recommend ? 'yes' : 'no') : ''
   );
   const [review, setReview] = useState(passedEditReview ? passedEditReview.comment : '');
-  const [contentType, setContentType] = useState(
-    passedEditReview ? passedEditReview.contentType : CONTENT_TYPES[0]
+  const [contentType, setContentType] = useState<string>(
+    passedEditReview?.contentType || CONTENT_TYPES[0]
   );
   const [pageLoading, setPageLoading] = useState(!character);
   const [checkingExistingReview, setCheckingExistingReview] = useState(!passedEditReview);
   const [submitLoading, setSubmitLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Non-blocking notices (switched to edit mode, couldn't check for an existing review, ...)
+  const [notice, setNotice] = useState<string | null>(null);
+  const hasTypedRef = useRef(false);
+
+  useDocumentTitle(
+    character ? (isEditing ? `Edit review – ${character.name}` : `Rate ${character.name}`) : 'Rate'
+  );
 
   const applyReviewToForm = (nextEdit: EditableReview | null) => {
     setEditReview(nextEdit);
@@ -70,15 +83,36 @@ const RatingPage = () => {
     setContentType(nextEdit?.contentType || CONTENT_TYPES[0]);
   };
 
+  // Switches to update mode for an existing review; typed input is kept, otherwise the form is filled
+  const switchToExistingReview = (existing: EditableReview) => {
+    if (hasTypedRef.current) {
+      setEditReview(existing);
+    } else {
+      applyReviewToForm(existing);
+    }
+  };
+
   useEffect(() => {
-    const state = (location.state ?? {}) as RatingPageState;
-    const nextEdit = state.editReviewData ?? null;
+    const state = readRatingPageState(location.state);
+    const passed = normalizeCharacter(state.character ?? location.state);
+    const hasMatchingPassed = Boolean(passed && passed.id === id);
+    const nextEdit = hasMatchingPassed ? (state.editReviewData ?? null) : null;
+    hasTypedRef.current = false;
     applyReviewToForm(nextEdit);
     setError(null);
+    setNotice(null);
 
-    const passed = normalizeCharacter(state.character ?? location.state);
-    if (passed && passed.id === id) {
+    if (hasMatchingPassed && passed) {
       setCharacter(passed);
+      setPageLoading(false);
+      return;
+    }
+
+    const cached = id
+      ? (queryClient.getQueryData<CharacterSummary | null>(queryKeys.character(id)) ?? null)
+      : null;
+    if (cached && cached.id === id) {
+      setCharacter(cached);
       setPageLoading(false);
       return;
     }
@@ -94,17 +128,17 @@ const RatingPage = () => {
       try {
         setCharacter(null);
         setPageLoading(true);
-        const data = await fetchCharacter(id, controller.signal);
-        const loaded = normalizeCharacter(data, id);
+        const loaded = await fetchCharacter(id, controller.signal);
         if (!loaded) {
           throw new Error('Could not look up character data for this URL.');
         }
         if (!controller.signal.aborted) {
+          queryClient.setQueryData(queryKeys.character(id), loaded);
           setCharacter(loaded);
         }
       } catch (err) {
         if (!isAbortError(err) && !controller.signal.aborted) {
-          console.error('Error loading character:', err);
+          logger.error('Error loading character:', err);
           setError(err instanceof Error ? err.message : 'Failed to load character information.');
         }
       } finally {
@@ -118,11 +152,11 @@ const RatingPage = () => {
     return () => {
       controller.abort();
     };
-  }, [id, location.state]);
+  }, [id, location.state, queryClient]);
 
   // Recover edit mode after a browser refresh (or direct URL visit) using a DB-only lookup
   useEffect(() => {
-    const state = (location.state ?? {}) as RatingPageState;
+    const state = readRatingPageState(location.state);
     if (state.editReviewData || !id) {
       setCheckingExistingReview(false);
       return;
@@ -137,23 +171,29 @@ const RatingPage = () => {
     }
 
     const controller = new AbortController();
-    setCheckingExistingReview(true);
+    // Don't hide the form with a loading spinner if the user already started typing before signing in
+    if (!hasTypedRef.current) {
+      setCheckingExistingReview(true);
+    }
 
     const loadExistingReview = async () => {
       try {
         const token = await getApiToken();
         if (!token || controller.signal.aborted) return;
-        const existing: ApiReview | null = await fetchMyCharacterReview(
-          id,
-          token,
-          controller.signal
-        );
-        if (existing && !controller.signal.aborted) {
-          applyReviewToForm(existing);
+        const existing = await fetchMyCharacterReview(id, token, controller.signal);
+        if (controller.signal.aborted) return;
+        if (existing) {
+          switchToExistingReview(existing);
+          setError(null);
+        } else {
+          setError((prev) => (prev === SIGN_IN_REQUIRED_MESSAGE ? null : prev));
         }
       } catch (err) {
-        if (!isAbortError(err)) {
-          console.error('Error checking existing review:', err);
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          logger.error('Error checking existing review:', err);
+          setNotice(
+            "We couldn't check whether you've already reviewed this player. You can still submit; if you have, we'll let you know."
+          );
         }
       } finally {
         if (!controller.signal.aborted) {
@@ -166,11 +206,33 @@ const RatingPage = () => {
     return () => {
       controller.abort();
     };
+    // switchToExistingReview only touches state setters and refs
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, location.state, isLoaded, isSignedIn, getApiToken]);
+
+  // A 409 means a review already exists: load it and switch to update mode
+  const recoverFromDuplicate = async (characterId: string, token: string) => {
+    try {
+      const existing = await fetchMyCharacterReview(characterId, token);
+      if (existing) {
+        switchToExistingReview(existing);
+        setError(null);
+        setNotice(
+          'You already reviewed this player, so we switched to editing your existing review. Submit again to update it.'
+        );
+        return;
+      }
+    } catch (lookupErr) {
+      logger.warn('Could not load existing review after 409:', lookupErr);
+    }
+    setError(
+      'You already left a review for this player. Open the character page to edit your review.'
+    );
+  };
 
   const handleSubmitReview = async () => {
     if (!isSignedIn) {
-      setError('You must be logged in to submit a rating.');
+      setError(SIGN_IN_REQUIRED_MESSAGE);
       openSignIn();
       return;
     }
@@ -203,17 +265,27 @@ const RatingPage = () => {
       contentType,
     };
 
+    let token: string | null = null;
     try {
-      const token = await requireApiToken();
+      token = await requireApiToken();
       if (isEditing && editReview) {
         await updateReview(editReview.id, reviewData, token);
       } else {
         await createReview(reviewData, token);
       }
-      navigate(`/detailpage/${encodeURIComponent(character.id)}`, { state: character });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.reviews(character.id) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.userReviews() }),
+        queryClient.invalidateQueries({ queryKey: ['search'] }),
+      ]);
+      // Replace so Back from the character page doesn't return to a stale form
+      navigate(`/detailpage/${encodeURIComponent(character.id)}`, {
+        replace: true,
+        state: character,
+      });
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setError('You already left a review for this player.');
+      if (err instanceof ApiError && err.status === 409 && token) {
+        await recoverFromDuplicate(character.id, token);
         return;
       }
       setError(
@@ -234,27 +306,46 @@ const RatingPage = () => {
     );
   }
 
+  if (!character) {
+    return (
+      <main className="rating-page-container">
+        <div className="error-message" role="alert">
+          {error || 'Character not found.'}
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className="rating-page-container">
       <h1 className="rating-name">
-        {isEditing
-          ? `Editing Review for ${character?.name}`
-          : character?.name || 'Unknown Character'}
+        {isEditing ? `Editing Review for ${character.name}` : character.name}
       </h1>
-      <p className="rating-add-rating">
-        Player in the {character?.server || 'Unknown Server'} server
-      </p>
+      <p className="rating-add-rating">Player in the {character.server} server</p>
+      {notice && <FeedbackBanner type="info" text={notice} onDismiss={() => setNotice(null)} />}
       <div className="rating-elements">
-        <RatingScale value={rating} onChange={(newValue) => setRating(newValue ?? 0)} />
+        <RatingScale
+          value={rating}
+          onChange={(newValue) => {
+            hasTypedRef.current = true;
+            setRating(newValue ?? 0);
+          }}
+        />
         <RatingYesNo
           question="Would you play with this player again?"
           value={playAgain}
-          onChange={setPlayAgain}
+          onChange={(val) => {
+            hasTypedRef.current = true;
+            setPlayAgain(val);
+          }}
         />
         <RatingYesNo
           question="Would you recommend others to play with this player?"
           value={recommend}
-          onChange={setRecommend}
+          onChange={(val) => {
+            hasTypedRef.current = true;
+            setRecommend(val);
+          }}
         />
 
         <div className="rating-component">
@@ -267,7 +358,10 @@ const RatingPage = () => {
             <select
               id="rating-content-type"
               value={contentType}
-              onChange={(e) => setContentType(e.target.value)}
+              onChange={(e) => {
+                hasTypedRef.current = true;
+                setContentType(e.target.value);
+              }}
               className="rating-select"
             >
               {CONTENT_TYPES.map((type) => (
@@ -290,7 +384,10 @@ const RatingPage = () => {
               id="rating-review-textarea"
               className="rating-text-review"
               value={review}
-              onChange={(e) => setReview(e.target.value)}
+              onChange={(e) => {
+                hasTypedRef.current = true;
+                setReview(e.target.value);
+              }}
               maxLength={MAX_REVIEW_LENGTH}
               placeholder="What do you want to let other players know about this player?"
             />
@@ -311,9 +408,9 @@ const RatingPage = () => {
         <div className="rating-component">
           <button
             type="button"
-            className="rating-submit-btn"
+            className="primary-btn rating-submit-btn"
             onClick={handleSubmitReview}
-            disabled={submitLoading || !character}
+            disabled={submitLoading}
           >
             {submitLoading ? 'Saving Changes...' : isEditing ? 'Update Review' : 'Submit Rating'}
           </button>

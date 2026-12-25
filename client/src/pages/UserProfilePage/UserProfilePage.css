@@ -67,7 +67,7 @@
   align-items: start;
 }
 
-.review-card-header h5 {
+.review-card-header h3 {
   margin: 0 0 0.25rem 0;
   font-size: 1.1rem;
   font-weight: 600;
@@ -83,15 +83,6 @@
 .review-character-link:hover {
   color: var(--color-accent-light);
   text-decoration: underline;
-}
-
-.review-world-tag {
-  font-size: 0.8rem;
-  color: var(--color-text-dashboard-muted);
-  background-color: var(--color-surface-dashboard-hover);
-  padding: 0.15rem 0.5rem;
-  border-radius: 4px;
-  border: 1px solid var(--color-border-dashboard-hover);
 }
 
 .rating-indicator-badge {
@@ -124,7 +115,27 @@
 }
 
 .review-card-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
   font-size: 0.8rem;
   color: #8fa0b5;
-  text-align: right;
+}
+
+.review-card-edited {
+  font-style: italic;
+}
+
+.review-card-actions {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.profile-load-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 1.5rem;
 }

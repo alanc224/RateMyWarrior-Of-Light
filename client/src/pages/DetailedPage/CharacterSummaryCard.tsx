@@ -3,18 +3,18 @@ import favicon1 from '../../assets/favicon1.png';
 import iconImg from '../../assets/icon.webp';
 import lodestone from '../../assets/lodestone.png';
 import type { CharacterSummary } from '../../utils/character';
+import type { CharacterReviewStats } from '../../types/review';
+import { loadRatingPage, prefetchRoute } from '../../routes/lazyPages';
 
-export interface CharacterReviewStats {
-  totalReviews: number;
-  roundedAverage: number;
-  dynamicRatings: number[];
-  playAgainPercent: number;
-  recommendPercent: number;
-}
+const prefetchRatingPage = () => prefetchRoute(loadRatingPage);
+
+export type { CharacterReviewStats };
 
 interface CharacterSummaryCardProps {
   character: CharacterSummary;
   stats: CharacterReviewStats;
+  reviewsLoading?: boolean;
+  hasOwnReview?: boolean;
   onRate: () => void;
   onOpenFFLogs: () => void;
   onOpenTomestone: () => void;
@@ -24,6 +24,8 @@ interface CharacterSummaryCardProps {
 export default function CharacterSummaryCard({
   character,
   stats,
+  reviewsLoading = false,
+  hasOwnReview = false,
   onRate,
   onOpenFFLogs,
   onOpenTomestone,
@@ -36,15 +38,36 @@ export default function CharacterSummaryCard({
     <div className="detailpage-container">
       <div className="player-details">
         <div className="rating-container">
-          <span className="player-rating-score">{totalReviews !== 0 ? roundedAverage : 'N/A'}</span>
+          <span className="player-rating-score">
+            {reviewsLoading ? '—' : totalReviews !== 0 ? roundedAverage.toFixed(1) : 'N/A'}
+          </span>
           <span className="player-rating-max-score">/ 5</span>
         </div>
 
         <p className="player-overall-quality">
-          {totalReviews !== 0 ? `Overall Quality Based on ${totalReviews} ` : 'No ratings yet. '}
-          <span className="player-overall-underline">
-            {totalReviews !== 0 ? 'rating(s)' : 'Add a rating.'}
-          </span>
+          {reviewsLoading ? (
+            'Loading ratings...'
+          ) : totalReviews !== 0 ? (
+            <>
+              Overall Quality Based on {totalReviews}{' '}
+              <span className="player-overall-underline">
+                {totalReviews === 1 ? 'rating' : 'ratings'}
+              </span>
+            </>
+          ) : (
+            <>
+              No ratings yet.{' '}
+              <button
+                type="button"
+                className="link-btn"
+                onClick={onRate}
+                onMouseEnter={prefetchRatingPage}
+                onFocus={prefetchRatingPage}
+              >
+                Add a rating.
+              </button>
+            </>
+          )}
         </p>
 
         <h1 className="player-name">{character.name}</h1>
@@ -64,8 +87,14 @@ export default function CharacterSummaryCard({
         )}
 
         <div className="rate-and-actions-wrapper">
-          <button type="button" className="rate-btn" onClick={onRate}>
-            Rate!
+          <button
+            type="button"
+            className="primary-btn rate-btn"
+            onClick={onRate}
+            onMouseEnter={prefetchRatingPage}
+            onFocus={prefetchRatingPage}
+          >
+            {hasOwnReview ? 'Edit Your Rating' : 'Rate!'}
           </button>
 
           <div className="action-button-group">

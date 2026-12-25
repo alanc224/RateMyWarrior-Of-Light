@@ -6,6 +6,7 @@
  *  - Deletes the `user_id` field from every review and backfills `voteCount`.
  *  - Replaces raw Clerk user IDs in `upvotedBy` / `downvotedBy` with per-review vote hashes.
  *    With CLERK_SECRET_KEY set, votes from accounts that no longer exist are dropped instead.
+ *  - Removes the persisted `reviewOwnerUsername` from reports (now resolved in memory for moderators).
  *
  * Usage (from the server folder, with the production .env values):
  *   npm run migrate:anonymize -- --dry-run   # report what would change
@@ -41,7 +42,9 @@ async function backfillUsers(clerkUsers) {
             { upsert: true }
         );
     }
-    console.log(`${DRY_RUN ? '[dry run] Would sync' : 'Synced'} ${clerkUsers.length} Clerk user(s) into the users collection.`);
+    console.log(
+        `${DRY_RUN ? '[dry run] Would sync' : 'Synced'} ${clerkUsers.length} Clerk user(s) into the users collection.`
+    );
 }
 
 async function stripUserGlobalHashes() {
@@ -105,7 +108,19 @@ async function migrateReviews(existingUserIds) {
     }
 
     const verb = DRY_RUN ? '[dry run] Would update' : 'Updated';
-    console.log(`${verb} ${changed} review(s); ${droppedVotes} vote(s) from deleted accounts ${DRY_RUN ? 'would be' : 'were'} removed.`);
+    console.log(
+        `${verb} ${changed} review(s); ${droppedVotes} vote(s) from deleted accounts ${DRY_RUN ? 'would be' : 'were'} removed.`
+    );
+}
+
+async function stripReportAuthorUsernames() {
+    const reports = mongoose.connection.collection('reports');
+    const filter = { reviewOwnerUsername: { $exists: true } };
+    const count = await reports.countDocuments(filter);
+    if (!DRY_RUN && count > 0) {
+        await reports.updateMany(filter, { $unset: { reviewOwnerUsername: '' } });
+    }
+    console.log(`${DRY_RUN ? '[dry run] Would strip' : 'Stripped'} reviewOwnerUsername from ${count} report(s).`);
 }
 
 async function main() {
@@ -117,7 +132,7 @@ async function main() {
     let existingUserIds = null;
     if (process.env.CLERK_SECRET_KEY) {
         const clerkUsers = await listAllClerkUsers();
-        existingUserIds = new Set(clerkUsers.map(u => u.id));
+        existingUserIds = new Set(clerkUsers.map((u) => u.id));
         await backfillUsers(clerkUsers);
     } else {
         console.log('CLERK_SECRET_KEY not set: skipped the users backfill and kept votes from deleted accounts.');
@@ -125,11 +140,12 @@ async function main() {
 
     await stripUserGlobalHashes();
     await migrateReviews(existingUserIds);
+    await stripReportAuthorUsernames();
     await mongoose.disconnect();
 }
 
 main().catch(async (err) => {
     console.error('Migration failed:', err.message);
-    await mongoose.disconnect();
+    await mongoose.disconnect().catch(() => {});
     process.exit(1);
 });

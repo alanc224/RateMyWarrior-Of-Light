@@ -1,26 +1,40 @@
 {
-  "name": "ratemywarrior-of-light",
-  "version": "1.0.0",
-  "description": "Project for CUNY Tech Prep",
-  "main": "index.js",
-  "scripts": {
-    "start": "node index.js",
-    "test": "node --test test/*.test.js",
-    "migrate:anonymize": "node scripts/anonymize-reviews.js"
-  },
-  "author": "",
-  "license": "ISC",
-  "dependencies": {
-    "@clerk/express": "^2.1.20",
-    "axios": "^1.12.2",
-    "cors": "^2.8.5",
-    "dotenv": "^17.2.3",
-    "express": "^5.1.0",
-    "express-rate-limit": "^8.5.2",
-    "mongoose": "^8.18.1",
-    "svix": "^1.94.0"
-  },
-  "overrides": {
-    "js-cookie": "^3.0.5"
-  }
+    "name": "ratemywarrior-of-light",
+    "version": "1.0.0",
+    "description": "Project for CUNY Tech Prep",
+    "main": "index.js",
+    "scripts": {
+        "start": "node index.js",
+        "test": "node --test test/*.test.js",
+        "lint": "eslint .",
+        "format": "prettier --write .",
+        "format:check": "prettier --check .",
+        "db:sync-indexes": "node scripts/sync-indexes.js",
+        "migrate:anonymize": "node scripts/anonymize-reviews.js",
+        "migrate:hashes": "node scripts/migrate-hashes.js",
+        "migrate:character-index": "node scripts/backfill-character-index.js"
+    },
+    "engines": {
+        "node": ">=20.19.0"
+    },
+    "author": "",
+    "license": "ISC",
+    "dependencies": {
+        "@clerk/express": "^2.1.20",
+        "cors": "^2.8.5",
+        "dotenv": "^17.2.3",
+        "express": "^5.1.0",
+        "express-rate-limit": "^8.5.2",
+        "mongoose": "^9.13.6",
+        "svix": "^1.94.0"
+    },
+    "overrides": {
+        "js-cookie": "^3.0.5"
+    },
+    "devDependencies": {
+        "@eslint/js": "^10.0.1",
+        "eslint": "^10.17.0",
+        "globals": "^17.15.1",
+        "prettier": "^3.10.3"
+    }
 }

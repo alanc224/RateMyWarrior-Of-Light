@@ -1,22 +1,22 @@
 FROM golang:1.25-alpine AS build
 
-LABEL maintainer="Roberto Santalla <roobre@roobre.es>"
+RUN apk add --no-cache ca-certificates
 
 WORKDIR /app
+
+# Download modules first so source edits preserve the Docker dependency layer cache
+COPY go.mod go.sum ./
+RUN go mod download
+RUN go mod verify
 
 COPY . .
-RUN go mod download && \
-    CGO_ENABLED=0 GOOS=linux go build -ldflags '-s -w' -o ffxivapi ./http/cmd
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags '-s -w' -o /app/ffxivapi ./http/cmd
 
-FROM alpine:3.22
+FROM scratch
 
-# Install root CAs for HTTPS requests to the Lodestone and run as an unprivileged user
-RUN apk add --no-cache ca-certificates && \
-    addgroup -S app && adduser -S -G app app
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /app/ffxivapi /ffxivapi
 
-WORKDIR /app
-COPY --from=build /app/http/swagger.yaml /app/http/swagger.yaml
-COPY --from=build /app/ffxivapi /app/ffxivapi
-
-USER app
-CMD ["/app/ffxivapi"]
+EXPOSE 8080
+USER 65532:65532
+ENTRYPOINT ["/ffxivapi"]

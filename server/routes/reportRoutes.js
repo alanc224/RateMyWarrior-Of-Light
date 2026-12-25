@@ -3,14 +3,13 @@ const router = express.Router();
 const { clerkClient } = require('@clerk/express');
 const Report = require('../models/report');
 const ReviewModel = require('../models/reviews');
-const { requireSignedIn, markUserBanned } = require('../middleware/auth');
+const { requireSignedIn, markUserBanned, persistBanStatus } = require('../middleware/auth');
 const { reportLimiter } = require('../middleware/rateLimits');
 const { isValidObjectId, REPORT_REASONS } = require('../utils/validation');
-const { characterUserHash } = require('../utils/hashing');
-const { findUsernameByGlobalHash } = require('../services/reviews');
+const { isReviewOwner } = require('../utils/hashing');
 const { usernameFor } = require('../services/clerk');
 
-router.post('/', requireSignedIn, reportLimiter, async (req, res) => {
+router.post('/', reportLimiter, requireSignedIn, async (req, res) => {
     const { reviewId, reason } = req.body || {};
 
     if (!isValidObjectId(reviewId)) {
@@ -20,26 +19,34 @@ router.post('/', requireSignedIn, reportLimiter, async (req, res) => {
         return res.status(400).json({ error: `Reason must be one of: ${REPORT_REASONS.join(', ')}.` });
     }
 
-    const originalReview = await ReviewModel.findById(reviewId);
+    const originalReview = await ReviewModel.findById(
+        reviewId,
+        'hash_user character_id character_name server comment'
+    ).lean();
     if (!originalReview) {
         return res.status(404).json({ error: 'Review not found.' });
     }
 
-    if (originalReview.hash_user === characterUserHash(req.userId, originalReview.character_id)) {
+    if (isReviewOwner(originalReview, req.userId)) {
         return res.status(403).json({ error: 'You cannot report your own review.' });
+    }
+
+    // Fail fast on duplicates before making a Clerk lookup
+    if (await Report.exists({ reviewId, reporterUserId: req.userId })) {
+        return res.status(409).json({ error: 'You have already reported this review.' });
     }
 
     const reporterUser = await clerkClient.users.getUser(req.userId);
     if (reporterUser.banned) {
         markUserBanned(req.userId);
+        await persistBanStatus(req.userId, true);
         return res.status(403).json({ error: 'Banned accounts cannot submit reports.' });
     }
     // Never fall back to email address; moderators are not permitted to view user emails
     const reporterUsername = usernameFor(reporterUser);
 
-    const reviewOwnerUsername = await findUsernameByGlobalHash(originalReview.global_user_hash)
-        || 'Unknown author';
-
+    // The review author's username is intentionally NOT stored: it is resolved in memory when
+    // moderators list reports, so a database dump cannot link reported reviews to accounts.
     try {
         await Report.create({
             reviewId,
@@ -47,7 +54,6 @@ router.post('/', requireSignedIn, reportLimiter, async (req, res) => {
             characterName: originalReview.character_name,
             server: originalReview.server,
             reviewContent: originalReview.comment,
-            reviewOwnerUsername,
             reporterUserId: req.userId,
             reporterUsername,
             timestamp: new Date()

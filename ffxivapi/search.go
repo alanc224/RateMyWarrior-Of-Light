@@ -2,29 +2,28 @@ package ffxivapi
 
 import (
 	"context"
-	"sort"
+	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/PuerkitoBio/goquery"
 )
 
-// Lodestone returns at most 20 search pages (50 results each). Because SearchPageContext
-// fetches only a single requested page per call, both world and worldless searches can
-// safely navigate up to Lodestone's 20-page ceiling without multi-page fan-out.
-const (
-	MaxSearchPagesWithWorld    = 20
-	MaxSearchPagesWithoutWorld = 20
-)
+// MaxSearchPages is Lodestone's maximum search pagination ceiling (20 pages × 50 results).
+// Because SearchPageContext fetches only a single requested page per call, both world and
+// worldless searches can safely navigate up to 20 pages without multi-page fan-out.
+const MaxSearchPages = 20
 
 type SearchResult struct {
-	ID     int
-	Level  int
-	Avatar string
-	Lang   string
-	Name   string
-	World  string
+	ID     int    `json:"ID"`
+	Level  int    `json:"Level"`
+	Avatar string `json:"Avatar"`
+	Lang   string `json:"Lang"`
+	Name   string `json:"Name"`
+	World  string `json:"World"`
 }
 
 type SearchPageResult struct {
@@ -33,62 +32,69 @@ type SearchPageResult struct {
 	TotalPages int            `json:"totalPages"`
 }
 
-func MaxSearchPages(world string) int {
-	if strings.TrimSpace(world) != "" {
-		return MaxSearchPagesWithWorld
-	}
-	return MaxSearchPagesWithoutWorld
-}
-
 func parseCharacters(doc *goquery.Document) []SearchResult {
-	results := []SearchResult{}
+	links := doc.Find("a.entry__link")
+	results := make([]SearchResult, 0, links.Length())
 
-	doc.Find("a.entry__link").Each(func(i int, sel *goquery.Selection) {
-		result := SearchResult{}
+	links.Each(func(_ int, sel *goquery.Selection) {
 		idlink, found := sel.Attr("href")
 		if !found {
 			return
 		}
 
-		parts := strings.Split(strings.Trim(idlink, "/"), "/")
-		if len(parts) == 0 {
+		trimmed := strings.TrimRight(idlink, "/")
+		segment := trimmed
+		if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
+			segment = trimmed[idx+1:]
+		}
+		id, err := strconv.Atoi(segment)
+		if err != nil || id <= 0 {
 			return
 		}
 
-		id, err := strconv.Atoi(parts[len(parts)-1])
-		if err != nil {
-			return
-		}
-		result.ID = id
-
-		image := sel.Find("img").First()
-		imagesrc, found := image.Attr("src")
+		imagesrc, found := sel.Find("img").First().Attr("src")
 		if !found {
 			return
 		}
 
-		result.Avatar = imagesrc
-		result.Name = strings.TrimSpace(sel.Find("p.entry__name").First().Text())
-		result.World = strings.TrimSpace(sel.Find("p.entry__world").First().Text())
-		result.Lang = strings.TrimSpace(sel.Find(".entry__chara__lang").First().Text())
-
 		// Level is optional; characters without one shown are still valid results
 		levelText := strings.TrimSpace(sel.Find(".entry__chara_info").First().Find("span").First().Text())
-		result.Level, _ = strconv.Atoi(levelText)
+		level, _ := strconv.Atoi(levelText)
 
-		results = append(results, result)
+		results = append(results, SearchResult{
+			ID:     id,
+			Level:  level,
+			Avatar: imagesrc,
+			Name:   strings.TrimSpace(sel.Find("p.entry__name").First().Text()),
+			World:  strings.TrimSpace(sel.Find("p.entry__world").First().Text()),
+			Lang:   strings.TrimSpace(sel.Find(".entry__chara__lang").First().Text()),
+		})
 	})
 
 	return results
 }
 
-// titleCase turns "faerie" or "FAERIE" into "Faerie", as the Lodestone expects
+// dataCenterPrefix marks Lodestone data-center filters such as "_dc_Aether" in the worldname param.
+const dataCenterPrefix = "_dc_"
+
+func upperFirst(s string) string {
+	r, size := utf8.DecodeRuneInString(s)
+	if r == utf8.RuneError {
+		return s
+	}
+	return string(unicode.ToUpper(r)) + s[size:]
+}
+
+// titleCase turns "faerie" or "FAERIE" into "Faerie", as the Lodestone expects.
+// Data-center filters keep their casing after the prefix: "_dc_aether" -> "_dc_Aether".
 func titleCase(s string) string {
-	words := strings.Fields(strings.ToLower(s))
+	words := strings.Fields(s)
 	for i, word := range words {
-		runes := []rune(word)
-		runes[0] = unicode.ToUpper(runes[0])
-		words[i] = string(runes)
+		if len(word) > len(dataCenterPrefix) && strings.EqualFold(word[:len(dataCenterPrefix)], dataCenterPrefix) {
+			words[i] = dataCenterPrefix + upperFirst(word[len(dataCenterPrefix):])
+			continue
+		}
+		words[i] = upperFirst(strings.ToLower(word))
 	}
 	return strings.Join(words, " ")
 }
@@ -98,107 +104,107 @@ func sanitizeQuery(characterName string) string {
 	return strings.Join(strings.Fields(cleaned), " ")
 }
 
-// buildSearchParams constructs the Lodestone query parameters for one results page
-func buildSearchParams(lodestoneQuery string, world string, page int) map[string]string {
-	params := map[string]string{
-		"q":         strings.TrimSpace(lodestoneQuery),
-		"worldname": "",
-		"page":      strconv.Itoa(page),
+// buildSearchParams constructs normalized Lodestone query parameters for one results page.
+// Query text is lowercased so callers with different casings share cache & singleflight entries.
+func buildSearchParams(lodestoneQuery string, world string, page int) url.Values {
+	params := url.Values{
+		"q":         {strings.ToLower(strings.TrimSpace(lodestoneQuery))},
+		"worldname": {""},
+		"page":      {strconv.Itoa(page)},
 	}
 
 	if world = strings.TrimSpace(world); world != "" {
-		params["worldname"] = titleCase(world)
+		params.Set("worldname", titleCase(world))
 	}
 
 	return params
 }
 
-// matchesNameQuery enforces positional matching against FFXIV's "<First> <Last>" character names:
-//   - For a 1-word query: the word must appear anywhere (case-insensitively) in the character's first name.
-//   - For a 2-word query: the 1st word must be an EXACT (case-insensitive) match for the character's first name,
-//     and the 2nd word must appear anywhere (case-insensitively) in the character's last name.
-func matchesNameQuery(characterName string, query string) bool {
-	queryParts := strings.Fields(strings.ToLower(sanitizeQuery(query)))
+// matchNameBucket returns a relevance bucket (0 = exact, 1 = prefix, 2 = contains)
+// and true if characterName satisfies the positional matching rules for pre-lowercased queryParts:
+//   - 1-word query: word must appear anywhere in the character's first name.
+//   - 2-word query: 1st word must EXACTLY match first name; 2nd word must appear in last name.
+func matchNameBucket(characterName string, queryParts []string) (int, bool) {
 	if len(queryParts) == 0 || len(queryParts) > 2 {
-		return false
+		return 0, false
 	}
-
 	nameParts := strings.Fields(strings.ToLower(characterName))
 	if len(nameParts) == 0 {
-		return false
+		return 0, false
 	}
 
 	if len(queryParts) == 1 {
-		return strings.Contains(nameParts[0], queryParts[0])
+		if !strings.Contains(nameParts[0], queryParts[0]) {
+			return 0, false
+		}
+		if nameParts[0] == queryParts[0] {
+			return 0, true
+		}
+		if strings.HasPrefix(nameParts[0], queryParts[0]) {
+			return 1, true
+		}
+		return 2, true
 	}
 
-	if len(nameParts) < 2 {
-		return false
+	if len(nameParts) < 2 || nameParts[0] != queryParts[0] || !strings.Contains(nameParts[1], queryParts[1]) {
+		return 0, false
 	}
-	return nameParts[0] == queryParts[0] && strings.Contains(nameParts[1], queryParts[1])
+	if nameParts[1] == queryParts[1] {
+		return 0, true
+	}
+	if strings.HasPrefix(nameParts[1], queryParts[1]) {
+		return 1, true
+	}
+	return 2, true
 }
 
-// matchRank orders exact matches before prefix matches before interior/suffix substring matches.
-func matchRank(characterName string, queryParts []string) int {
-	nameParts := strings.Fields(strings.ToLower(characterName))
-	if len(nameParts) == 0 || len(queryParts) == 0 {
-		return 3
-	}
-	firstExact := nameParts[0] == queryParts[0]
-	firstPrefix := strings.HasPrefix(nameParts[0], queryParts[0])
-
-	if len(queryParts) == 1 {
-		if firstExact {
-			return 0
-		}
-		if firstPrefix {
-			return 1
-		}
-		return 2
-	}
-
-	if len(nameParts) < 2 {
-		return 3
-	}
-	lastExact := nameParts[1] == queryParts[1]
-	lastPrefix := strings.HasPrefix(nameParts[1], queryParts[1])
-
-	if firstExact && lastExact {
-		return 0
-	}
-	if firstExact && lastPrefix {
-		return 1
-	}
-	if firstPrefix && lastPrefix {
-		return 2
-	}
-	return 3
+func matchesNameQuery(characterName string, query string) bool {
+	queryParts := strings.Fields(strings.ToLower(sanitizeQuery(query)))
+	_, ok := matchNameBucket(characterName, queryParts)
+	return ok
 }
 
+// filterAndRankResults filters by positional name rules and stably partitions into
+// [exact, prefix, contains] buckets in a single O(N) pass.
 func filterAndRankResults(results []SearchResult, query string) []SearchResult {
 	queryParts := strings.Fields(strings.ToLower(sanitizeQuery(query)))
-	filtered := make([]SearchResult, 0, len(results))
+	if len(queryParts) == 0 || len(queryParts) > 2 {
+		return []SearchResult{}
+	}
+
+	var buckets [3][]SearchResult
+	total := 0
 	for _, r := range results {
-		if matchesNameQuery(r.Name, query) {
-			filtered = append(filtered, r)
+		if bucket, ok := matchNameBucket(r.Name, queryParts); ok {
+			buckets[bucket] = append(buckets[bucket], r)
+			total++
 		}
 	}
-	sort.SliceStable(filtered, func(i, j int) bool {
-		return matchRank(filtered[i].Name, queryParts) < matchRank(filtered[j].Name, queryParts)
-	})
-	return filtered
+
+	ranked := make([]SearchResult, 0, total)
+	for i := range buckets {
+		ranked = append(ranked, buckets[i]...)
+	}
+	return ranked
 }
 
-func parseTotalPages(doc *goquery.Document, maxPages int) int {
+// parseTotalPages reads the pager without relying on its localized wording ("Page 1 of 20",
+// "Seite 1 von 20", "1 / 20"): it takes the last integer in the current-page label and the page=
+// parameter of the "last page" link, whichever is larger.
+func parseTotalPages(doc *goquery.Document) int {
 	totalPages := 1
-	pagesText := doc.Find(".btn__pager__current").First().Text()
-	if fields := strings.Fields(pagesText); len(fields) > 0 {
-		if parsed, err := strconv.Atoi(fields[len(fields)-1]); err == nil && parsed > 0 {
-			totalPages = parsed
+	if nums := integers(doc.Find(".btn__pager__current").First().Text()); len(nums) > 0 && nums[len(nums)-1] > totalPages {
+		totalPages = nums[len(nums)-1]
+	}
+	if href, ok := doc.Find("a.btn__pager__next--all").First().Attr("href"); ok {
+		if u, err := url.Parse(href); err == nil {
+			if last, err := strconv.Atoi(u.Query().Get("page")); err == nil && last > totalPages {
+				totalPages = last
+			}
 		}
 	}
-	if totalPages > maxPages {
-		return maxPages
+	if totalPages > MaxSearchPages {
+		return MaxSearchPages
 	}
 	return totalPages
 }
@@ -208,69 +214,99 @@ func (api *FFXIVAPI) SearchPage(characterName string, world string, page int) (*
 	return api.SearchPageContext(context.Background(), characterName, world, page)
 }
 
-func (api *FFXIVAPI) fetchSingleSearchPage(ctx context.Context, lodestoneQuery string, originalQuery string, world string, page int, maxPages int) (*SearchPageResult, bool, error) {
-	doc, err := api.lodestone(ctx, "/lodestone/character/", buildSearchParams(lodestoneQuery, world, page))
+func (api *FFXIVAPI) fetchSingleSearchPage(ctx context.Context, lodestoneQuery string, originalQuery string, world string, page int) (*SearchPageResult, bool, error) {
+	query := buildQuery("/lodestone/character/", buildSearchParams(lodestoneQuery, world, page))
+	cacheKey := query + "|" + strings.ToLower(originalQuery)
+	if api.CacheTTL > 0 {
+		api.ensureCaches()
+		if cached, ok := api.searchCache.get(cacheKey); ok {
+			return cached.result, cached.hadRaw, nil
+		}
+	}
+
+	doc, err := api.lodestone(ctx, query)
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("search page %d: %w", page, err)
 	}
 
 	if doc.Find("p.parts__zero").Length() > 0 {
-		return &SearchPageResult{
+		res := &SearchPageResult{
 			Results:    []SearchResult{},
 			Page:       page,
 			TotalPages: 1,
-		}, false, nil
+		}
+		if api.CacheTTL > 0 {
+			api.searchCache.set(cacheKey, cachedSearchPage{result: res, hadRaw: false}, api.CacheTTL)
+		}
+		return res, false, nil
 	}
 
-	return &SearchPageResult{
+	// A real results page always has either the "no results" marker or result entries
+	if doc.Find("a.entry__link").Length() == 0 {
+		return nil, false, fmt.Errorf("search page %d: %w", page, api.parseFailure(query, "no result entries or empty-result marker"))
+	}
+
+	res := &SearchPageResult{
 		Results:    filterAndRankResults(parseCharacters(doc), originalQuery),
 		Page:       page,
-		TotalPages: parseTotalPages(doc, maxPages),
-	}, true, nil
+		TotalPages: parseTotalPages(doc),
+	}
+	if api.CacheTTL > 0 {
+		api.searchCache.set(cacheKey, cachedSearchPage{result: res, hadRaw: true}, api.CacheTTL)
+	}
+	return res, true, nil
 }
 
 // SearchPageContext fetches a single Lodestone search page while honoring context cancellation.
-// For 2-word queries (e.g. "Shin Sakura"), it queries Lodestone with phrase quotes ("Shin Sakura")
+// For 2-word queries (e.g. "Shin Sakura"), it queries Lodestone with phrase quotes ("shin sakura")
 // first so Lodestone returns ordered exact/phrase matches on page 1 instead of burying older
-// characters behind reversed/substring noise across 10+ pages; if the quoted search finds no
-// matches (e.g. partial first name like "Shi Sak"), it falls back to an unquoted search.
+// characters behind reversed/substring noise across 10+ pages. If the quoted page 1 search finds
+// no matches (e.g. an interior last-name substring like "Shin kura"), it falls back to an unquoted
+// search with our positional name filter.
+// Queries with no usable words or more than two words, and pages beyond MaxSearchPages, return ErrInvalidQuery.
 func (api *FFXIVAPI) SearchPageContext(ctx context.Context, characterName string, world string, page int) (*SearchPageResult, error) {
 	if page < 1 {
 		page = 1
 	}
-	maxPages := MaxSearchPages(world)
-	if page > maxPages {
-		return &SearchPageResult{
-			Results:    []SearchResult{},
-			Page:       page,
-			TotalPages: maxPages,
-		}, nil
+	if page > MaxSearchPages {
+		return nil, fmt.Errorf("%w: page %d exceeds the Lodestone maximum of %d", ErrInvalidQuery, page, MaxSearchPages)
 	}
 
 	cleanQuery := sanitizeQuery(characterName)
 	queryParts := strings.Fields(cleanQuery)
 	if len(queryParts) == 0 || len(queryParts) > 2 {
-		return &SearchPageResult{
-			Results:    []SearchResult{},
-			Page:       page,
-			TotalPages: 1,
-		}, nil
+		return nil, fmt.Errorf("%w: name must be one or two words, got %d", ErrInvalidQuery, len(queryParts))
 	}
 
 	if len(queryParts) == 2 {
 		quoted := `"` + cleanQuery + `"`
-		res, hadRawResults, err := api.fetchSingleSearchPage(ctx, quoted, cleanQuery, world, page, maxPages)
+		// Check page 1 first (0ms cache hit on subsequent pages) to decide quoted vs unquoted mode
+		// consistently across pages without double-fetching or returning mismatched page 2 results.
+		p1Res, p1HadRaw, err := api.fetchSingleSearchPage(ctx, quoted, cleanQuery, world, 1)
 		if err != nil {
 			return nil, err
 		}
-		if hadRawResults && (len(res.Results) > 0 || res.TotalPages > 1) {
+		quotedActive := p1HadRaw && (len(p1Res.Results) > 0 || p1Res.TotalPages > 1)
+		if quotedActive {
+			if page == 1 {
+				return p1Res, nil
+			}
+			if page > p1Res.TotalPages {
+				return &SearchPageResult{
+					Results:    []SearchResult{},
+					Page:       page,
+					TotalPages: p1Res.TotalPages,
+				}, nil
+			}
+			res, _, err := api.fetchSingleSearchPage(ctx, quoted, cleanQuery, world, page)
+			if err != nil {
+				return nil, err
+			}
 			return res, nil
 		}
-		// Quoted phrase returned no matches (e.g. interior last-name substring like "Shin kura");
-		// fall back to unquoted Lodestone query with our positional name filter.
 	}
 
-	res, _, err := api.fetchSingleSearchPage(ctx, cleanQuery, cleanQuery, world, page, maxPages)
+	res, _, err := api.fetchSingleSearchPage(ctx, cleanQuery, cleanQuery, world, page)
 	if err != nil {
 		return nil, err
 	}

@@ -1,12 +1,35 @@
+import { useRef } from 'react';
 import './RatingYesNo.css';
+
+type YesNo = 'yes' | 'no';
 
 interface RatingYesNoProps {
   question: string;
-  value: 'yes' | 'no' | '';
-  onChange: (newValue: 'yes' | 'no') => void;
+  value: YesNo | '';
+  onChange: (newValue: YesNo) => void;
 }
 
+// ARIA radio group: one tab stop (checked option, or "Yes" when unanswered) and arrow keys
+// move focus and selection together.
 const RatingYesNo = ({ question, value, onChange }: RatingYesNoProps) => {
+  const yesRef = useRef<HTMLButtonElement>(null);
+  const noRef = useRef<HTMLButtonElement>(null);
+  const tabStop: YesNo = value === 'no' ? 'no' : 'yes';
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, current: YesNo) => {
+    if (
+      event.key === 'ArrowRight' ||
+      event.key === 'ArrowLeft' ||
+      event.key === 'ArrowUp' ||
+      event.key === 'ArrowDown'
+    ) {
+      event.preventDefault();
+      const next: YesNo = current === 'yes' ? 'no' : 'yes';
+      (next === 'yes' ? yesRef : noRef).current?.focus();
+      onChange(next);
+    }
+  };
+
   return (
     <div className="rating-component">
       <div className="rating-question">
@@ -14,12 +37,15 @@ const RatingYesNo = ({ question, value, onChange }: RatingYesNoProps) => {
       </div>
       <div className="image-radios" role="radiogroup" aria-label={question}>
         <button
+          ref={yesRef}
           type="button"
           role="radio"
           aria-checked={value === 'yes'}
           aria-label="Yes"
+          tabIndex={tabStop === 'yes' ? 0 : -1}
           className={`image-radio ${value === 'yes' ? 'selected' : ''}`}
           onClick={() => onChange('yes')}
+          onKeyDown={(e) => handleKeyDown(e, 'yes')}
         >
           <svg
             className="image-radio__icon"
@@ -40,12 +66,15 @@ const RatingYesNo = ({ question, value, onChange }: RatingYesNoProps) => {
         </button>
 
         <button
+          ref={noRef}
           type="button"
           role="radio"
           aria-checked={value === 'no'}
           aria-label="No"
+          tabIndex={tabStop === 'no' ? 0 : -1}
           className={`image-radio ${value === 'no' ? 'selected' : ''}`}
           onClick={() => onChange('no')}
+          onKeyDown={(e) => handleKeyDown(e, 'no')}
         >
           <svg
             className="image-radio__icon"

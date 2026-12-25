@@ -1,9 +1,11 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useDocumentTitle } from '../../hooks/useDocumentTitle';
 import './404.css';
 import notFoundImage from '../../assets/404.webp';
 
 const NotFound: React.FC = () => {
+  useDocumentTitle('Page Not Found');
   const navigate = useNavigate();
 
   return (

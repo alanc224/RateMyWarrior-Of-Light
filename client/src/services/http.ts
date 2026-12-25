@@ -1,4 +1,8 @@
-const API_BASE_URL = (import.meta.env.VITE_ENVIRONMENT ?? '').replace(/\/+$/, '');
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL ??
+  import.meta.env.VITE_ENVIRONMENT ??
+  ''
+).replace(/\/+$/, '');
 
 export class ApiError extends Error {
   readonly status: number;
@@ -11,22 +15,24 @@ export class ApiError extends Error {
 }
 
 export function isAbortError(error: unknown): boolean {
-  return error instanceof DOMException && error.name === 'AbortError';
+  return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError';
 }
 
 // Parses a JSON response body without throwing on empty or non-JSON bodies
-export async function readJson<T>(response: Response): Promise<T | null> {
+async function readJsonLoose(response: Response): Promise<unknown> {
   try {
-    return (await response.json()) as T;
+    return await response.json();
   } catch {
     return null;
   }
 }
 
 // Extracts the server's { error } message from a failed response, or returns the fallback
-export async function readErrorMessage(response: Response, fallback: string): Promise<string> {
-  const body = await readJson<{ error?: unknown }>(response);
-  return typeof body?.error === 'string' ? body.error : fallback;
+async function readErrorMessage(response: Response, fallback: string): Promise<string> {
+  const body = await readJsonLoose(response);
+  const error =
+    typeof body === 'object' && body !== null ? (body as { error?: unknown }).error : undefined;
+  return typeof error === 'string' ? error : fallback;
 }
 
 export interface ApiRequestOptions {
@@ -37,7 +43,19 @@ export interface ApiRequestOptions {
   fallbackError?: string;
 }
 
-export async function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+export const INVALID_RESPONSE_MESSAGE = 'Received an invalid response from the server.';
+export const EMPTY_RESPONSE_MESSAGE = 'Received an empty response from the server.';
+
+/**
+ * Performs a JSON API request.
+ * Resolves to `null` when a successful response has no body (e.g. 204), and throws an
+ * ApiError when a successful response has a body that isn't valid JSON (e.g. an HTML page).
+ * The parsed value is NOT validated — callers must check its shape before using it.
+ */
+export async function apiRequest<T = unknown>(
+  path: string,
+  options: ApiRequestOptions = {}
+): Promise<T | null> {
   const {
     method = 'GET',
     body,
@@ -66,5 +84,26 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
     throw new ApiError(message, response.status);
   }
 
-  return (await readJson<T>(response)) as T;
+  const text = await response.text();
+  if (!text.trim()) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new ApiError(INVALID_RESPONSE_MESSAGE, response.status);
+  }
+}
+
+// Same as apiRequest, but a body is required: an empty 2xx response throws an ApiError
+export async function apiRequestWithBody<T = unknown>(
+  path: string,
+  options: ApiRequestOptions = {}
+): Promise<T> {
+  const data = await apiRequest<T>(path, options);
+  if (data === null) {
+    throw new ApiError(EMPTY_RESPONSE_MESSAGE, 200);
+  }
+  return data;
 }

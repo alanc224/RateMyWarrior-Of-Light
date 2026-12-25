@@ -1,30 +1,37 @@
-import { lazy, Suspense } from 'react';
+import { lazy } from 'react';
 import { Routes, Route } from 'react-router-dom';
 import Home from './pages/Home/Home';
 import SiteLayout from './layouts/SiteLayout';
-import DashboardLayout from './layouts/DashboardLayout';
 import RoleGate from './components/RoleGate';
+import ScrollToTop from './components/ScrollToTop';
+import {
+  loadDashboardLayout,
+  loadResultsPage,
+  loadDetailedPage,
+  loadRatingPage,
+  loadNotFoundPage,
+  loadUserProfilePage,
+  loadModToolsPage,
+  loadAdminDashboardPage,
+} from './routes/lazyPages';
 
-const ResultsPage = lazy(() => import('./pages/ResultsPage/ResultsPage'));
-const DetailedPage = lazy(() => import('./pages/DetailedPage/DetailedPage'));
-const RatingPage = lazy(() => import('./pages/RatingPage/RatingPage'));
-const NotFound = lazy(() => import('./pages/404/404'));
-const UserProfilePage = lazy(() => import('./pages/UserProfilePage/UserProfilePage'));
-const ModToolsPage = lazy(() => import('./pages/ModToolsPage/ModToolsPage'));
-const AdminDashboardPage = lazy(() => import('./pages/AdminDashboardPage/AdminDashboardPage'));
+const DashboardLayout = lazy(loadDashboardLayout);
+const ResultsPage = lazy(loadResultsPage);
+const DetailedPage = lazy(loadDetailedPage);
+const RatingPage = lazy(loadRatingPage);
+const NotFound = lazy(loadNotFoundPage);
+const UserProfilePage = lazy(loadUserProfilePage);
+const ModToolsPage = lazy(loadModToolsPage);
+const AdminDashboardPage = lazy(loadAdminDashboardPage);
 
 function App() {
   return (
-    <Suspense
-      fallback={
-        <div className="route-loading" role="status">
-          Loading…
-        </div>
-      }
-    >
+    <>
+      <ScrollToTop />
       <Routes>
         <Route path="/" element={<Home />} />
 
+        {/* SiteLayout wraps every lazy route in a single Suspense boundary */}
         <Route element={<SiteLayout />}>
           <Route path="/results/player/:query" element={<ResultsPage />} />
           <Route path="/results/player/:world/:query" element={<ResultsPage />} />
@@ -61,7 +68,7 @@ function App() {
           <Route path="*" element={<NotFound />} />
         </Route>
       </Routes>
-    </Suspense>
+    </>
   );
 }
 

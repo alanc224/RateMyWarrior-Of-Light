@@ -6,7 +6,13 @@ const CLERK_PAGE_SIZE = 500;
 // Never falls back to an email address so moderators are never shown private emails.
 function usernameFor(user) {
     const id = String(user?.id || '');
-    return user?.username || user?.firstName || user?.first_name || `warrior_${id.substring(5, 10)}`;
+    const candidates = [user?.username, user?.firstName, user?.first_name];
+    for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate.trim()) {
+            return candidate.trim();
+        }
+    }
+    return `warrior_${id.substring(5, 10)}`;
 }
 
 async function listClerkUsers({ limit = 50, offset = 0, query = '' } = {}) {
