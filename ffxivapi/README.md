@@ -20,7 +20,10 @@ Lightweight Go HTTP proxy that scrapes FFXIV Lodestone character search pages an
 | `FFXIVAPI_ALLOW_ANONYMOUS` | `false` | Set to `true` to allow running without `FFXIVAPI_KEY` (local development only) |
 | `FFXIVAPI_REGION` | `eu` | Lodestone region (`na`, `eu`, `jp`, `de`, `fr`) |
 | `FFXIVAPI_SERVER` | *(derived)* | Explicit Lodestone base URL override (`http://` or `https://`) |
-| `FFXIVAPI_MIN_INTERVAL_MS` | `250` | Minimum delay between outgoing Lodestone requests |
+| `FFXIVAPI_MIN_INTERVAL_MS` | `1000` | Minimum delay between outgoing Lodestone requests (floor `100`) |
+| `FFXIVAPI_MAX_CONCURRENT` | `2` | Maximum simultaneous in-flight Lodestone requests |
+
+If the Lodestone answers with `202 Accepted` (an edge bot challenge instead of the page), the request is **not** retried: it is logged and returned as `503` with an `X-Lodestone-Blocked: 1` header so callers can show a clear message.
 | `FFXIVAPI_NOCACHE` | `false` | Set to `true` to disable the 15-minute in-memory parsed-result LRU cache (up to 1,000 entries per cache for characters and search pages; concurrent cache misses are still coalesced via singleflight) |
 | `FFXIVAPI_LOGLVL` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
 | `FFXIVAPI_LOGFMT` | `json` | Log output format (`json` or `text`) |

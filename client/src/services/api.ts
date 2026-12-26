@@ -162,8 +162,13 @@ export async function searchCharacters(
       fallbackError: 'Failed to search characters. Please try again.',
     });
   } catch (error) {
-    // The Lodestone proxy sheds load with 503 (busy) or 429 (rate limited)
-    if (error instanceof ApiError && (error.status === 503 || error.status === 429)) {
+    // The Lodestone proxy sheds load with 503 (busy) or 429 (rate limited); a Lodestone block
+    // keeps the server's own explanation instead of the generic "busy" message
+    if (
+      error instanceof ApiError &&
+      error.code !== 'LODESTONE_BLOCKED' &&
+      (error.status === 503 || error.status === 429)
+    ) {
       throw new ApiError(SEARCH_BUSY_MESSAGE, error.status);
     }
     throw error;

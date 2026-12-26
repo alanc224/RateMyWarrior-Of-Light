@@ -149,6 +149,31 @@ test('character search negatively caches upstream failures and maps 503/400', as
     searchCache.clearSearchCache();
 });
 
+test('character search reports a Lodestone block distinctly and negatively caches it', async (t) => {
+    searchCache.clearSearchCache();
+    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    let calls = 0;
+    mockProxyFetch(t, async () => {
+        calls++;
+        return new Response('lodestone blocked automated request', {
+            status: 503,
+            headers: { 'X-Lodestone-Blocked': '1' }
+        });
+    });
+
+    await withServer(buildTestApp(), async (baseUrl) => {
+        for (let i = 0; i < 2; i++) {
+            const res = await fetch(`${baseUrl}/api/characters?name=Shin&world=Odin`);
+            assert.equal(res.status, 503);
+            const body = await res.json();
+            assert.equal(body.code, 'LODESTONE_BLOCKED');
+            assert.match(body.error, /blocking/i);
+        }
+        assert.equal(calls, 1, 'repeat request should come from the negative cache, not the proxy');
+    });
+    searchCache.clearSearchCache();
+});
+
 test('GET /api/reviews/:id/reviews returns paginated reviews, server stats, and caller vote without loading vote arrays', async (t) => {
     auth.clearAuthCaches();
     const voterId = 'user_voterabc';

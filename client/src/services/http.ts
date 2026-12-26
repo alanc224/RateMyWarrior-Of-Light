@@ -6,11 +6,13 @@ export const API_BASE_URL = (
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly code?: string;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -27,12 +29,18 @@ async function readJsonLoose(response: Response): Promise<unknown> {
   }
 }
 
-// Extracts the server's { error } message from a failed response, or returns the fallback
-async function readErrorMessage(response: Response, fallback: string): Promise<string> {
+// Extracts the server's { error, code } from a failed response, falling back to the given message
+async function readErrorBody(
+  response: Response,
+  fallback: string
+): Promise<{ message: string; code?: string }> {
   const body = await readJsonLoose(response);
-  const error =
-    typeof body === 'object' && body !== null ? (body as { error?: unknown }).error : undefined;
-  return typeof error === 'string' ? error : fallback;
+  const record =
+    typeof body === 'object' && body !== null ? (body as { error?: unknown; code?: unknown }) : {};
+  return {
+    message: typeof record.error === 'string' ? record.error : fallback,
+    code: typeof record.code === 'string' ? record.code : undefined,
+  };
 }
 
 export interface ApiRequestOptions {
@@ -80,8 +88,8 @@ export async function apiRequest<T = unknown>(
   });
 
   if (!response.ok) {
-    const message = await readErrorMessage(response, fallbackError);
-    throw new ApiError(message, response.status);
+    const { message, code } = await readErrorBody(response, fallbackError);
+    throw new ApiError(message, response.status, code);
   }
 
   const text = await response.text();

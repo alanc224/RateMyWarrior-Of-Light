@@ -64,6 +64,12 @@ async function fetchSearchResults(cacheKey, name, world, page) {
 }
 
 function sendSearchError(res, error) {
+    if (error.code === 'LODESTONE_BLOCKED') {
+        return res.status(503).json({
+            error: 'The Lodestone is currently blocking character searches from this site. Please try again later.',
+            code: 'LODESTONE_BLOCKED'
+        });
+    }
     if (error.status === 429) {
         return res.status(429).json({ error: 'The Lodestone is rate limiting searches. Please try again shortly.' });
     }
@@ -125,7 +131,7 @@ router.get('/', searchLimiter, worldlessSearchLimiter, async (req, res) => {
         if (!pending) {
             pending = fetchSearchResults(cacheKey, characterName, worldName, page)
                 .catch((error) => {
-                    setFailedSearch(cacheKey, { status: error.status, message: error.message });
+                    setFailedSearch(cacheKey, { status: error.status, message: error.message, code: error.code });
                     throw error;
                 })
                 .finally(() => inFlightSearches.delete(cacheKey));
@@ -137,6 +143,7 @@ router.get('/', searchLimiter, worldlessSearchLimiter, async (req, res) => {
     } catch (error) {
         logger.error('proxy_search_failed', {
             status: error.status || 0,
+            code: error.code || undefined,
             error: error.message
         });
         sendSearchError(res, error);

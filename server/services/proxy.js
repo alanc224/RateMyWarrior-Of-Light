@@ -8,9 +8,11 @@ let lastHealthCheckAt = 0;
 let inFlightHealthCheck = null;
 
 class ProxyHttpError extends Error {
-    constructor(message, status) {
+    constructor(message, status, code = null) {
         super(message);
         this.status = status;
+        // 'LODESTONE_BLOCKED' when the Lodestone answered with a bot challenge (never auto-retry)
+        this.code = code;
     }
 }
 
@@ -53,7 +55,12 @@ async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
 
     if (!response.ok) {
         await discardBody(response);
-        throw new ProxyHttpError(`Proxy responded with HTTP ${response.status}`, response.status);
+        const blocked = response.headers.get('x-lodestone-blocked') === '1';
+        throw new ProxyHttpError(
+            blocked ? 'Lodestone blocked the proxy request.' : `Proxy responded with HTTP ${response.status}`,
+            response.status,
+            blocked ? 'LODESTONE_BLOCKED' : null
+        );
     }
 
     try {

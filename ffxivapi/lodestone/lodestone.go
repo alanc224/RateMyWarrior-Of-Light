@@ -37,6 +37,24 @@ func (lhe HTTPError) Error() string {
 	return fmt.Sprintf("lodestone returned status %d %s", lhe, http.StatusText(int(lhe)))
 }
 
+// ErrBlocked is matched (via errors.Is) when the Lodestone's edge protection answered with a
+// bot challenge (HTTP 202 Accepted) instead of the requested page. Such responses are never retried.
+var ErrBlocked = errors.New("lodestone edge protection blocked the request")
+
+// BlockedError reports a bot-challenge response. It matches ErrBlocked via errors.Is and unwraps
+// to the HTTPError carrying the upstream status.
+type BlockedError struct {
+	Status int
+}
+
+func (e *BlockedError) Error() string {
+	return fmt.Sprintf("%v (status %d %s)", ErrBlocked, e.Status, http.StatusText(e.Status))
+}
+
+func (e *BlockedError) Is(target error) bool { return target == ErrBlocked }
+
+func (e *BlockedError) Unwrap() error { return HTTPError(e.Status) }
+
 const (
 	LodestoneHTTPTimeout  = 20 * time.Second
 	maxErrorBodyDrainSize = 64 << 10 // 64 KiB cap when draining non-200 bodies for keep-alive reuse
@@ -166,6 +184,20 @@ func (hlp *HTTPClient) RequestContext(ctx context.Context, query string) (io.Rea
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxErrorBodyDrainSize))
 		_ = response.Body.Close()
 		lastStatusCode = response.StatusCode
+
+		// A 202 on a plain page GET is an edge bot challenge, not a page; fail fast and log
+		// diagnostic headers so operators can see what is answering.
+		if response.StatusCode == http.StatusAccepted {
+			cancel()
+			slog.Warn("lodestone answered with a bot challenge instead of the page; not retrying",
+				"status", response.StatusCode,
+				"wafAction", response.Header.Get("X-Amzn-Waf-Action"),
+				"cfMitigated", response.Header.Get("Cf-Mitigated"),
+				"server", response.Header.Get("Server"),
+				"contentType", response.Header.Get("Content-Type"),
+			)
+			return nil, &BlockedError{Status: response.StatusCode}
+		}
 
 		if !shouldRetry(response.StatusCode) {
 			cancel()

@@ -158,3 +158,27 @@ func TestHTTPClient_RedactsQueryInURLError(t *testing.T) {
 		t.Fatalf("expected query string to be redacted from error, got %q", err.Error())
 	}
 }
+
+func TestHTTPClient_BotChallenge202IsNotRetried(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		rw.Header().Set("X-Amzn-Waf-Action", "challenge")
+		rw.WriteHeader(http.StatusAccepted)
+		_, _ = rw.Write([]byte("<html>challenge</html>"))
+	}))
+	defer srv.Close()
+
+	client := &HTTPClient{Server: srv.URL, HTTPClient: srv.Client()}
+	_, err := client.RequestContext(context.Background(), "/lodestone/character/?q=cloud")
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("expected ErrBlocked, got %v", err)
+	}
+	var herr HTTPError
+	if !errors.As(err, &herr) || herr != http.StatusAccepted {
+		t.Fatalf("expected BlockedError to unwrap to HTTPError(202), got %v", err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("expected exactly 1 upstream hit (no retry on 202), got %d", got)
+	}
+}

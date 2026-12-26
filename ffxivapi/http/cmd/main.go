@@ -19,8 +19,10 @@ import (
 )
 
 const (
-	defaultMinRequestInterval = 250 * time.Millisecond
+	// Conservative pacing keeps our footprint on the Lodestone small; override with env vars.
+	defaultMinRequestInterval = 1000 * time.Millisecond
 	minRequestIntervalFloor   = 100 * time.Millisecond
+	defaultMaxConcurrent      = 2
 	shutdownTimeout           = 8 * time.Second // below Docker's default 10s stop grace period
 	maxIdleConnsPerHost       = 16
 	defaultParsedCacheTTL     = 15 * time.Minute
@@ -135,15 +137,24 @@ func main() {
 			minInterval = minRequestIntervalFloor
 		}
 	}
-	slog.Info("lodestone throttle configured", "minInterval", minInterval.String())
+	maxConcurrent := defaultMaxConcurrent
+	if envConcurrent := strings.TrimSpace(os.Getenv("FFXIVAPI_MAX_CONCURRENT")); envConcurrent != "" {
+		n, err := strconv.Atoi(envConcurrent)
+		if err != nil || n < 1 {
+			fatal("FFXIVAPI_MAX_CONCURRENT must be a positive integer")
+		}
+		maxConcurrent = n
+	}
+	slog.Info("lodestone throttle configured", "minInterval", minInterval.String(), "maxConcurrent", maxConcurrent)
 
 	// Clone DefaultTransport with higher per-host keep-alive pooling since all requests target Lodestone
 	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
 	baseTransport.MaxIdleConnsPerHost = maxIdleConnsPerHost
 
 	throttle := &lodestone.ThrottledRoundTripper{
-		RoundTripper: baseTransport,
-		MinInterval:  minInterval,
+		RoundTripper:  baseTransport,
+		MinInterval:   minInterval,
+		MaxConcurrent: maxConcurrent,
 	}
 	// Coalesce concurrent requests for the same URL without storing raw HTML; parsed structs
 	// are cached at the FFXIVAPI layer instead (much smaller, zero re-parsing, never caches bad pages).

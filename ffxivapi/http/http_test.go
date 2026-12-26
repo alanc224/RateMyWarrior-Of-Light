@@ -227,18 +227,20 @@ func TestCharacterSummaryMode(t *testing.T) {
 
 func TestUpstreamErrorMapping(t *testing.T) {
 	cases := []struct {
-		name       string
-		err        error
-		wantStatus int
-		retryAfter string
+		name        string
+		err         error
+		wantStatus  int
+		retryAfter  string
+		wantBlocked bool
 	}{
-		{"rate limited", fmt.Errorf("wrapped: %w", lodestone.HTTPError(http.StatusTooManyRequests)), http.StatusTooManyRequests, ""},
-		{"throttle saturated", &lodestone.SaturatedError{RetryAfter: 2500 * time.Millisecond}, http.StatusServiceUnavailable, "3"},
-		{"bare saturated sentinel", fmt.Errorf("x: %w", lodestone.ErrThrottleSaturated), http.StatusServiceUnavailable, "5"},
-		{"timeout", fmt.Errorf("x: %w", context.DeadlineExceeded), http.StatusGatewayTimeout, ""},
-		{"parse", fmt.Errorf("x: %w", ffxivapi.ErrParse), http.StatusBadGateway, ""},
-		{"upstream 500", lodestone.HTTPError(http.StatusInternalServerError), http.StatusBadGateway, ""},
-		{"other", errors.New("boom"), http.StatusBadGateway, ""},
+		{"bot challenge", fmt.Errorf("wrapped: %w", &lodestone.BlockedError{Status: http.StatusAccepted}), http.StatusServiceUnavailable, "", true},
+		{"rate limited", fmt.Errorf("wrapped: %w", lodestone.HTTPError(http.StatusTooManyRequests)), http.StatusTooManyRequests, "", false},
+		{"throttle saturated", &lodestone.SaturatedError{RetryAfter: 2500 * time.Millisecond}, http.StatusServiceUnavailable, "3", false},
+		{"bare saturated sentinel", fmt.Errorf("x: %w", lodestone.ErrThrottleSaturated), http.StatusServiceUnavailable, "5", false},
+		{"timeout", fmt.Errorf("x: %w", context.DeadlineExceeded), http.StatusGatewayTimeout, "", false},
+		{"parse", fmt.Errorf("x: %w", ffxivapi.ErrParse), http.StatusBadGateway, "", false},
+		{"upstream 500", lodestone.HTTPError(http.StatusInternalServerError), http.StatusBadGateway, "", false},
+		{"other", errors.New("boom"), http.StatusBadGateway, "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -250,6 +252,9 @@ func TestUpstreamErrorMapping(t *testing.T) {
 				}
 				if got := rec.Header().Get("Retry-After"); got != tc.retryAfter {
 					t.Fatalf("%s: Retry-After = %q, want %q", target, got, tc.retryAfter)
+				}
+				if got := rec.Header().Get("X-Lodestone-Blocked") == "1"; got != tc.wantBlocked {
+					t.Fatalf("%s: X-Lodestone-Blocked present = %v, want %v", target, got, tc.wantBlocked)
 				}
 			}
 		})
