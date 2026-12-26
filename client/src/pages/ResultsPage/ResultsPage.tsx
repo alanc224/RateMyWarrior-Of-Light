@@ -10,11 +10,15 @@ import { isAbortError } from '../../services/http';
 import { sortPlayersByRating } from '../../utils/character';
 import { clampPage, parsePageParam } from '../../utils/pagination';
 import { logger } from '../../utils/logger';
+import { delay } from '../../utils/delay';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
 import { queryKeys } from '../../queryClient';
 import './ResultsPage.css';
 
 const LEGACY_RESULTS_PER_PAGE = 10;
+// Short pause on the loading screen before a search is sent, so rapid back-to-back searches
+// don't burst the Lodestone. Leaving or changing the search during the pause sends nothing.
+const SEARCH_DELAY_MS = 1500;
 
 interface SearchPageData {
   results: PlayerInfo[];
@@ -39,6 +43,7 @@ function ResultsPage() {
     enabled: Boolean(query.trim()),
     staleTime: 2 * 60 * 1000,
     queryFn: async ({ signal }) => {
+      await delay(SEARCH_DELAY_MS, signal);
       const searchResp = await searchCharacters(query, world, requestedPage, signal);
       if (searchResp.results.length === 0) {
         return {

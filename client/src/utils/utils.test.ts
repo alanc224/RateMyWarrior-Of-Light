@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { delay } from './delay';
 import { isValidCharacterId, normalizeCharacter, sortPlayersByRating } from './character';
 import { buildSearchPath } from './searchPath';
 import { clampPage, parsePageParam, MAX_SEARCH_PAGE } from './pagination';
@@ -161,5 +162,28 @@ describe('CSP and production env helpers', () => {
         apiBaseUrl: 'https://api.example.com',
       })
     ).toEqual([]);
+  });
+});
+
+describe('delay', () => {
+  it('resolves after the given time', async () => {
+    vi.useFakeTimers();
+    const done = vi.fn();
+    const pending = delay(1500).then(done);
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+    expect(done).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('rejects with an AbortError when aborted during the wait', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const pending = delay(1500, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    vi.useRealTimers();
   });
 });
