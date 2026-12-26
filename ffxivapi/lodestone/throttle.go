@@ -22,6 +22,9 @@ const (
 	MinRequestBudget = 2 * time.Second
 	// DefaultMaxConcurrent caps simultaneous in-flight upstream Lodestone requests.
 	DefaultMaxConcurrent = 4
+	// DefaultBlockPause is how long ALL outgoing requests are paused after the Lodestone answers with a
+	// bot challenge (HTTP 202), so our own traffic doesn't keep the server IP flagged.
+	DefaultBlockPause = 10 * time.Minute
 )
 
 // ErrThrottleSaturated is returned when a request cannot be admitted because its deadline would expire
@@ -43,17 +46,36 @@ func (e *SaturatedError) Is(target error) bool {
 	return target == ErrThrottleSaturated
 }
 
+// PausedError is returned without contacting the Lodestone while requests are paused after a bot
+// challenge. It matches ErrBlocked via errors.Is.
+type PausedError struct {
+	Remaining time.Duration
+}
+
+func (e *PausedError) Error() string {
+	return fmt.Sprintf("%v; outgoing requests paused for another %s", ErrBlocked, e.Remaining.Round(time.Second))
+}
+
+// Is reports whether target is ErrBlocked.
+func (e *PausedError) Is(target error) bool {
+	return target == ErrBlocked
+}
+
 // ThrottledRoundTripper spaces outgoing requests at least MinInterval apart across all callers,
 // so a burst of searches can't flood the Lodestone. Place it below any cache so cache hits aren't delayed.
 // When the upstream answers 429 (or 503 with Retry-After) every caller is paused for a cooldown period.
+// When it answers with a bot challenge (202) every request fails immediately, without being sent,
+// for BlockPause.
 type ThrottledRoundTripper struct {
 	RoundTripper  http.RoundTripper
 	MinInterval   time.Duration
-	MaxConcurrent int // <= 0 defaults to DefaultMaxConcurrent
+	MaxConcurrent int           // <= 0 defaults to DefaultMaxConcurrent
+	BlockPause    time.Duration // <= 0 defaults to DefaultBlockPause
 
 	mu            sync.Mutex
 	next          time.Time
 	cooldownUntil time.Time
+	blockedUntil  time.Time
 	semOnce       sync.Once
 	sem           chan struct{}
 }
@@ -79,6 +101,20 @@ func (t *ThrottledRoundTripper) CoolingDownUntil() time.Time {
 // InCooldown reports whether upstream requests are currently paused after a 429/503.
 func (t *ThrottledRoundTripper) InCooldown() bool {
 	return time.Now().Before(t.CoolingDownUntil())
+}
+
+// BlockedUntil returns the time until which requests are paused after a bot challenge (zero if never).
+func (t *ThrottledRoundTripper) BlockedUntil() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.blockedUntil
+}
+
+func (t *ThrottledRoundTripper) blockPause() time.Duration {
+	if t.BlockPause > 0 {
+		return t.BlockPause
+	}
+	return DefaultBlockPause
 }
 
 // CooldownRemaining returns the remaining cooldown duration, or 0 if not currently in cooldown.
@@ -187,6 +223,9 @@ func (t *ThrottledRoundTripper) RoundTrip(r *http.Request) (*http.Response, erro
 	if err := r.Context().Err(); err != nil {
 		return nil, err
 	}
+	if remaining := time.Until(t.BlockedUntil()); remaining > 0 {
+		return nil, &PausedError{Remaining: remaining}
+	}
 	if err := t.checkAdmission(r.Context()); err != nil {
 		return nil, err
 	}
@@ -256,8 +295,17 @@ func (t *ThrottledRoundTripper) RoundTrip(r *http.Request) (*http.Response, erro
 	return resp, nil
 }
 
-// observe starts a global cooldown when the upstream signals overload.
+// observe starts a global cooldown when the upstream signals overload, and a global pause when it
+// answers with a bot challenge.
 func (t *ThrottledRoundTripper) observe(resp *http.Response) {
+	if resp.StatusCode == http.StatusAccepted {
+		until := time.Now().Add(t.blockPause())
+		t.mu.Lock()
+		t.blockedUntil = laterOf(t.blockedUntil, until)
+		t.mu.Unlock()
+		return
+	}
+
 	retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After"))
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:

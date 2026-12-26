@@ -338,7 +338,19 @@ func TestHealthAndStatusEndpoints(t *testing.T) {
 	if rec := do(api, http.MethodHead, "/status", "secret-key"); rec.Code != http.StatusOK || rec.Body.Len() != 0 {
 		t.Fatalf("expected 200 with empty body on HEAD /status with idle throttle, got %d %q", rec.Code, rec.Body.String())
 	}
+
+	// Active bot-challenge pause -> /status returns 503 BLOCKED with the blocked header
+	api.SetCooldownReporter(fakeBlocked{until: time.Now().Add(10 * time.Minute)})
+	blocked := do(api, http.MethodGet, "/status", "secret-key")
+	if blocked.Code != http.StatusServiceUnavailable || blocked.Body.String() != "BLOCKED" || blocked.Header().Get("X-Lodestone-Blocked") != "1" {
+		t.Fatalf("expected 503 BLOCKED with X-Lodestone-Blocked during block pause, got %d %q", blocked.Code, blocked.Body.String())
+	}
 }
+
+type fakeBlocked struct{ until time.Time }
+
+func (fakeBlocked) CoolingDownUntil() time.Time { return time.Time{} }
+func (f fakeBlocked) BlockedUntil() time.Time   { return f.until }
 
 func TestRateLimit429EmitsRetryAfterDuringCooldown(t *testing.T) {
 	api := newTestAPI(&stubLodestoneClient{err: lodestone.HTTPError(http.StatusTooManyRequests)})

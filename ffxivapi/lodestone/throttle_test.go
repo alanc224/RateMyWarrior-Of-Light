@@ -3,7 +3,9 @@ package lodestone
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -489,5 +491,34 @@ func TestThrottledRoundTripper_SemHeldUntilBodyClosed(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got != 2 {
 		t.Fatalf("expected 2 total upstream calls, got %d", got)
+	}
+}
+
+func TestThrottledRoundTripper_PausesAllRequestsAfterBotChallenge(t *testing.T) {
+	var hits int32
+	upstream := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		atomic.AddInt32(&hits, 1)
+		return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(strings.NewReader("challenge")), Header: http.Header{}, Request: r}, nil
+	})
+	throttle := &ThrottledRoundTripper{RoundTripper: upstream, BlockPause: time.Minute}
+
+	req, _ := http.NewRequest(http.MethodGet, "https://example.test/lodestone/character/?q=a", nil)
+	resp, err := throttle.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("first request should reach upstream, got %v", err)
+	}
+	_ = resp.Body.Close()
+	if rem := time.Until(throttle.BlockedUntil()); rem <= 50*time.Second {
+		t.Fatalf("expected ~1m block pause after 202, got %v", rem)
+	}
+
+	req2, _ := http.NewRequest(http.MethodGet, "https://example.test/lodestone/character/?q=b", nil)
+	_, err = throttle.RoundTrip(req2)
+	var perr *PausedError
+	if !errors.Is(err, ErrBlocked) || !errors.As(err, &perr) {
+		t.Fatalf("expected PausedError matching ErrBlocked during pause, got %v", err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("expected no upstream request during the pause, got %d hits", got)
 	}
 }

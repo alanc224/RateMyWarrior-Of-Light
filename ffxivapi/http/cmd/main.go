@@ -145,7 +145,15 @@ func main() {
 		}
 		maxConcurrent = n
 	}
-	slog.Info("lodestone throttle configured", "minInterval", minInterval.String(), "maxConcurrent", maxConcurrent)
+	blockPause := lodestone.DefaultBlockPause
+	if envPause := strings.TrimSpace(os.Getenv("FFXIVAPI_BLOCK_PAUSE_SECONDS")); envPause != "" {
+		secs, err := strconv.Atoi(envPause)
+		if err != nil || secs < 1 {
+			fatal("FFXIVAPI_BLOCK_PAUSE_SECONDS must be a positive integer")
+		}
+		blockPause = time.Duration(secs) * time.Second
+	}
+	slog.Info("lodestone throttle configured", "minInterval", minInterval.String(), "maxConcurrent", maxConcurrent, "blockPause", blockPause.String())
 
 	// Clone DefaultTransport with higher per-host keep-alive pooling since all requests target Lodestone
 	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
@@ -155,6 +163,7 @@ func main() {
 		RoundTripper:  baseTransport,
 		MinInterval:   minInterval,
 		MaxConcurrent: maxConcurrent,
+		BlockPause:    blockPause,
 	}
 	// Coalesce concurrent requests for the same URL without storing raw HTML; parsed structs
 	// are cached at the FFXIVAPI layer instead (much smaller, zero re-parsing, never caches bad pages).

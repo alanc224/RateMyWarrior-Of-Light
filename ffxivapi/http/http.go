@@ -190,6 +190,18 @@ func (h *Api) cooldownRemaining() time.Duration {
 	return 0
 }
 
+// blockedRemaining reports how much longer requests stay paused after a Lodestone bot challenge.
+func (h *Api) blockedRemaining() time.Duration {
+	b, ok := h.cooldown.(interface{ BlockedUntil() time.Time })
+	if !ok {
+		return 0
+	}
+	if remaining := time.Until(b.BlockedUntil()); remaining > 0 {
+		return remaining
+	}
+	return 0
+}
+
 // health is the public container liveness probe. It always returns 200 OK so an upstream
 // Lodestone cooldown never triggers platform restarts that would wipe the in-memory cache.
 func (h *Api) health(rw http.ResponseWriter, r *http.Request) {
@@ -204,6 +216,15 @@ func (h *Api) health(rw http.ResponseWriter, r *http.Request) {
 // status is the authenticated throttle readiness endpoint used by the Express backend.
 func (h *Api) status(rw http.ResponseWriter, r *http.Request) {
 	rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if remaining := h.blockedRemaining(); remaining > 0 {
+		rw.Header().Set("Retry-After", retryAfterSeconds(remaining))
+		rw.Header().Set("X-Lodestone-Blocked", "1")
+		rw.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method != http.MethodHead {
+			_, _ = rw.Write([]byte("BLOCKED"))
+		}
+		return
+	}
 	if remaining := h.cooldownRemaining(); remaining > 0 {
 		rw.Header().Set("Retry-After", retryAfterSeconds(remaining))
 		rw.WriteHeader(http.StatusServiceUnavailable)

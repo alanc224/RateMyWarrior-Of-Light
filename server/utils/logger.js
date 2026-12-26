@@ -40,10 +40,12 @@ function requestLogger(req, res, next) {
 
     const start = process.hrtime.bigint();
     res.on('finish', () => {
-        if (req.path === '/health' && res.statusCode < 400) return;
+        // Full path (routers rewrite req.path to be mount-relative); query string dropped so search terms aren't logged
+        const fullPath = String(req.originalUrl || req.url || '').split('?')[0];
+        if (fullPath === '/health' && res.statusCode < 400) return;
         const latencyMs = Number(process.hrtime.bigint() - start) / 1e6;
         const level = res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info';
-        const rawPath = String(req.path || '');
+        const rawPath = fullPath;
         const safePath = rawPath.length > MAX_LOG_PATH_LENGTH ? `${rawPath.slice(0, MAX_LOG_PATH_LENGTH)}…` : rawPath;
         writeLog(level, 'http_request', {
             requestId,
