@@ -188,6 +188,10 @@ func TestParseRetryAfter(t *testing.T) {
 		"-3":                            DefaultCooldown,
 		"12":                            12 * time.Second,
 		"999":                           MaxCooldown,
+		"9223372037":                    MaxCooldown, // overflows int64 nanoseconds if multiplied before clamping
+		"10000000000":                   MaxCooldown,
+		"99999999999999999999999999":    MaxCooldown,     // overflows int64 itself (strconv.ErrRange)
+		"-99999999999999999999999999":   DefaultCooldown, // negative strconv.ErrRange
 		"Thu, 01 Jan 2026 12:00:30 GMT": 30 * time.Second,
 		"Thu, 01 Jan 2026 11:00:00 GMT": DefaultCooldown,
 	}
@@ -243,5 +247,247 @@ func TestThrottledRoundTripper_CapsConcurrentRequests(t *testing.T) {
 
 	if got := atomic.LoadInt32(&maxSeen); got > 2 {
 		t.Fatalf("expected at most 2 concurrent upstream requests, saw %d", got)
+	}
+}
+
+func TestThrottledRoundTripper_SemAcquiredBeforeReserveNoSlotLeak(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	rt := &ThrottledRoundTripper{
+		MaxConcurrent: 1,
+		MinInterval:   10 * time.Minute,
+		RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			close(started)
+			<-release
+			return makeResponse(http.StatusOK, "ok"), nil
+		}),
+	}
+
+	req1Done := make(chan error, 1)
+	go func() {
+		req1, _ := http.NewRequest(http.MethodGet, "https://example.test/1", nil)
+		resp, err := rt.RoundTrip(req1)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		req1Done <- err
+	}()
+	<-started
+
+	rt.mu.Lock()
+	nextAfterFirst := rt.next
+	rt.mu.Unlock()
+
+	// Req 2 has no deadline so it passes checkAdmission and blocks waiting for sem;
+	// cancelling it while waiting on sem must NOT have touched rt.next.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	req2Done := make(chan error, 1)
+	go func() {
+		req2, _ := http.NewRequestWithContext(ctx2, http.MethodGet, "https://example.test/2", nil)
+		_, err := rt.RoundTrip(req2)
+		req2Done <- err
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancel2()
+	if err := <-req2Done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for req2, got %v", err)
+	}
+
+	rt.mu.Lock()
+	nextAfterCancel := rt.next
+	rt.mu.Unlock()
+	if !nextAfterCancel.Equal(nextAfterFirst) {
+		t.Fatalf("cancelled sem waiter leaked a slot: next=%v want %v", nextAfterCancel, nextAfterFirst)
+	}
+
+	close(release)
+	if err := <-req1Done; err != nil {
+		t.Fatalf("req1 failed: %v", err)
+	}
+}
+
+func TestThrottledRoundTripper_FailFastBeforeSemDuringCooldown(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	rt := &ThrottledRoundTripper{
+		MaxConcurrent: 1,
+		RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			close(started)
+			<-release
+			return makeResponse(http.StatusOK, "ok"), nil
+		}),
+	}
+
+	req1Done := make(chan error, 1)
+	go func() {
+		req1, _ := http.NewRequest(http.MethodGet, "https://example.test/1", nil)
+		resp, err := rt.RoundTrip(req1)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		req1Done <- err
+	}()
+	<-started
+
+	// Activate a 30s cooldown while sem is saturated
+	rt.mu.Lock()
+	rt.cooldownUntil = time.Now().Add(30 * time.Second)
+	rt.mu.Unlock()
+	if rt.CooldownRemaining() <= 0 {
+		t.Fatal("expected positive CooldownRemaining")
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	req2, _ := http.NewRequestWithContext(ctx2, http.MethodGet, "https://example.test/2", nil)
+	start := time.Now()
+	if _, err := rt.RoundTrip(req2); !errors.Is(err, ErrThrottleSaturated) {
+		t.Fatalf("expected ErrThrottleSaturated, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("expected immediate fail-fast before sem, took %v", elapsed)
+	}
+
+	close(release)
+	if err := <-req1Done; err != nil {
+		t.Fatalf("req1 failed: %v", err)
+	}
+}
+
+func TestThrottledRoundTripper_RechecksCooldownAfterWake(t *testing.T) {
+	var calls int32
+	rt := &ThrottledRoundTripper{
+		MinInterval:   80 * time.Millisecond,
+		MaxConcurrent: 4,
+		RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			atomic.AddInt32(&calls, 1)
+			return makeResponse(http.StatusOK, "ok"), nil
+		}),
+	}
+
+	// First request sets next = now + 80ms
+	req1, _ := http.NewRequest(http.MethodGet, "https://example.test/1", nil)
+	resp, err := rt.RoundTrip(req1)
+	if err != nil {
+		t.Fatalf("req1 failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// Req 2 has enough budget for the 80ms wait (2.4s > 80ms + 2s), so it goes to sleep on timer.C
+	ctx2, cancel2 := context.WithTimeout(context.Background(), MinRequestBudget+400*time.Millisecond)
+	defer cancel2()
+	req2Done := make(chan error, 1)
+	go func() {
+		req2, _ := http.NewRequestWithContext(ctx2, http.MethodGet, "https://example.test/2", nil)
+		resp, err := rt.RoundTrip(req2)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		req2Done <- err
+	}()
+
+	// Trigger a 5s cooldown while req2 is sleeping on its 80ms timer
+	time.Sleep(15 * time.Millisecond)
+	rt.mu.Lock()
+	rt.cooldownUntil = time.Now().Add(5 * time.Second)
+	rt.mu.Unlock()
+
+	if err := <-req2Done; !errors.Is(err, ErrThrottleSaturated) {
+		t.Fatalf("expected req2 to fail with ErrThrottleSaturated after waking into cooldown, got %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("expected req2 not to dispatch during cooldown (1 upstream call), got %d", got)
+	}
+
+	// Also verify a caller without a tight deadline waits out a short cooldown injected mid-sleep
+	rt2 := &ThrottledRoundTripper{
+		MinInterval:   40 * time.Millisecond,
+		MaxConcurrent: 4,
+		RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return makeResponse(http.StatusOK, "ok"), nil
+		}),
+	}
+	reqA, _ := http.NewRequest(http.MethodGet, "https://example.test/a", nil)
+	respA, err := rt2.RoundTrip(reqA)
+	if err != nil {
+		t.Fatalf("reqA failed: %v", err)
+	}
+	_ = respA.Body.Close()
+
+	var dispatchedAt time.Time
+	rt2.RoundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dispatchedAt = time.Now()
+		return makeResponse(http.StatusOK, "ok"), nil
+	})
+	reqBDone := make(chan error, 1)
+	go func() {
+		reqB, _ := http.NewRequest(http.MethodGet, "https://example.test/b", nil)
+		respB, err := rt2.RoundTrip(reqB)
+		if err == nil {
+			_ = respB.Body.Close()
+		}
+		reqBDone <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cooldownEnd := time.Now().Add(120 * time.Millisecond)
+	rt2.mu.Lock()
+	rt2.cooldownUntil = cooldownEnd
+	rt2.mu.Unlock()
+
+	if err := <-reqBDone; err != nil {
+		t.Fatalf("reqB failed: %v", err)
+	}
+	if dispatchedAt.Before(cooldownEnd) {
+		t.Fatalf("reqB dispatched at %v before cooldown ended at %v", dispatchedAt, cooldownEnd)
+	}
+}
+
+func TestThrottledRoundTripper_SemHeldUntilBodyClosed(t *testing.T) {
+	var calls int32
+	rt := &ThrottledRoundTripper{
+		MaxConcurrent: 1,
+		RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			atomic.AddInt32(&calls, 1)
+			return makeResponse(http.StatusOK, "streamed"), nil
+		}),
+	}
+
+	req1, _ := http.NewRequest(http.MethodGet, "https://example.test/1", nil)
+	resp1, err := rt.RoundTrip(req1)
+	if err != nil {
+		t.Fatalf("req1 failed: %v", err)
+	}
+
+	req2Done := make(chan error, 1)
+	go func() {
+		req2, _ := http.NewRequest(http.MethodGet, "https://example.test/2", nil)
+		resp2, err := rt.RoundTrip(req2)
+		if err == nil {
+			_ = resp2.Body.Close()
+		}
+		req2Done <- err
+	}()
+
+	// While resp1.Body stays open, req2 must remain blocked on sem
+	time.Sleep(40 * time.Millisecond)
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("expected req2 to block while resp1.Body is open, got %d upstream calls", got)
+	}
+
+	// Closing resp1.Body (even multiple times) releases sem exactly once
+	_ = resp1.Body.Close()
+	_ = resp1.Body.Close()
+
+	select {
+	case err := <-req2Done:
+		if err != nil {
+			t.Fatalf("req2 failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("req2 did not proceed after resp1.Body.Close()")
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("expected 2 total upstream calls, got %d", got)
 	}
 }

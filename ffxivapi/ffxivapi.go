@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,11 +27,11 @@ var (
 	// (invalid name/world, more than two words, or a page beyond MaxSearchPages).
 	ErrInvalidQuery = errors.New("invalid search query")
 	// ErrDocumentTooLarge is returned when a Lodestone response exceeds lodestone.MaxDocumentSize.
-	ErrDocumentTooLarge = errors.New("lodestone document too large")
+	ErrDocumentTooLarge = lodestone.ErrDocumentTooLarge
 )
 
 // parseSem bounds concurrent HTML parsing, which is CPU and allocation heavy.
-var parseSem = make(chan struct{}, runtime.NumCPU()*2)
+var parseSem = make(chan struct{}, max(runtime.GOMAXPROCS(0)*2, 2))
 
 type cachedSearchPage struct {
 	result *SearchPageResult
@@ -45,9 +46,11 @@ type FFXIVAPI struct {
 	CacheTTL        time.Duration
 	CacheMaxEntries int
 
-	cacheOnce   sync.Once
-	charCache   *parsedCache[*Character]
-	searchCache *parsedCache[cachedSearchPage]
+	cacheOnce    sync.Once
+	charCache    *parsedCache[*Character]
+	searchCache  *parsedCache[cachedSearchPage]
+	charFlight   flightGroup[*Character]
+	searchFlight flightGroup[cachedSearchPage]
 }
 
 func (api *FFXIVAPI) ensureCaches() {
@@ -64,10 +67,16 @@ func buildQuery(path string, params url.Values) string {
 	return path
 }
 
+// redactQuery strips any query parameters so search terms are not emitted in logs or error messages.
+func redactQuery(query string) string {
+	path, _, _ := strings.Cut(query, "?")
+	return path
+}
+
 // invalidate drops any cached copy of query so an unparseable page isn't served again.
 func (api *FFXIVAPI) invalidate(query string) {
 	if inv, ok := api.Lodestone.(lodestone.Invalidator); ok {
-		slog.Debug("invalidating cached lodestone page", "query", query)
+		slog.Debug("invalidating cached lodestone page", "path", redactQuery(query))
 		inv.Invalidate(query)
 	}
 }
@@ -75,12 +84,13 @@ func (api *FFXIVAPI) invalidate(query string) {
 // parseFailure invalidates the cached page for query and returns an ErrParse-wrapped error.
 func (api *FFXIVAPI) parseFailure(query string, detail string) error {
 	api.invalidate(query)
-	return fmt.Errorf("%w: %s: %s", ErrParse, query, detail)
+	return fmt.Errorf("%w: %s: %s", ErrParse, redactQuery(query), detail)
 }
 
 // lodestone queries the given Lodestone query (path plus encoded params) and returns a parsed goquery document.
 func (api *FFXIVAPI) lodestone(ctx context.Context, query string) (*goquery.Document, error) {
-	slog.Debug("requesting lodestone page", "query", query)
+	logPath := redactQuery(query)
+	slog.Debug("requesting lodestone page", "path", logPath)
 	var (
 		response io.ReadCloser
 		err      error
@@ -93,31 +103,31 @@ func (api *FFXIVAPI) lodestone(ctx context.Context, query string) (*goquery.Docu
 	if err != nil {
 		var herr lodestone.HTTPError
 		if errors.As(err, &herr) && herr == http.StatusNotFound {
-			return nil, fmt.Errorf("%w: %s: %w", ErrNotFound, query, err)
+			return nil, fmt.Errorf("%w: %s: %w", ErrNotFound, logPath, err)
 		}
-		return nil, fmt.Errorf("requesting %s: %w", query, err)
+		return nil, fmt.Errorf("requesting %s: %w", logPath, err)
 	}
 	defer response.Close()
 
 	body, err := io.ReadAll(io.LimitReader(response, lodestone.MaxDocumentSize+1))
 	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", query, err)
+		return nil, fmt.Errorf("reading %s: %w", logPath, err)
 	}
 	if len(body) > lodestone.MaxDocumentSize {
-		return nil, fmt.Errorf("%w: %s exceeded %d bytes", ErrDocumentTooLarge, query, lodestone.MaxDocumentSize)
+		return nil, fmt.Errorf("%w: %s exceeded %d bytes", ErrDocumentTooLarge, logPath, lodestone.MaxDocumentSize)
 	}
 
 	select {
 	case parseSem <- struct{}{}:
 	case <-ctx.Done():
-		return nil, fmt.Errorf("waiting to parse %s: %w", query, ctx.Err())
+		return nil, fmt.Errorf("waiting to parse %s: %w", logPath, ctx.Err())
 	}
 	defer func() { <-parseSem }()
 
 	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
 	if err != nil {
 		api.invalidate(query)
-		return nil, fmt.Errorf("%w: parsing %s: %w", ErrParse, query, err)
+		return nil, fmt.Errorf("%w: parsing %s: %w", ErrParse, logPath, err)
 	}
 	return doc, nil
 }

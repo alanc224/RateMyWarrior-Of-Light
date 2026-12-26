@@ -3,10 +3,11 @@ import type { UserRole } from '../../hooks/useUserRole';
 
 interface UsersTableProps {
   users: ModUserAccount[];
-  totalCount: number;
+  totalCount: number | null;
   page: number;
   pageSize: number;
   loading: boolean;
+  loadFailed: boolean;
   searchInput: string;
   currentRole: UserRole;
   currentUserId?: string;
@@ -14,6 +15,7 @@ interface UsersTableProps {
   onSearchInputChange: (value: string) => void;
   onSearchSubmit: () => void;
   onPageChange: (page: number) => void;
+  onRetry: () => void;
   onRequestToggleBan: (account: ModUserAccount) => void;
   onChangeRole: (userId: string, currentRole: UserRole) => void;
   onRequestDelete: (account: ModUserAccount) => void;
@@ -25,6 +27,7 @@ export default function UsersTable({
   page,
   pageSize,
   loading,
+  loadFailed,
   searchInput,
   currentRole,
   currentUserId,
@@ -32,17 +35,18 @@ export default function UsersTable({
   onSearchInputChange,
   onSearchSubmit,
   onPageChange,
+  onRetry,
   onRequestToggleBan,
   onChangeRole,
   onRequestDelete,
 }: UsersTableProps) {
   const isAdmin = currentRole === 'admin';
-  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  const totalPages = Math.max(1, Math.ceil((totalCount ?? users.length) / pageSize));
 
   return (
     <div className="mod-queue-container">
       <div className="mod-users-header">
-        <h3>Registered Users ({totalCount})</h3>
+        <h3>Registered Users{totalCount !== null ? ` (${totalCount})` : ''}</h3>
         <form
           className="mod-users-search"
           onSubmit={(e) => {
@@ -68,6 +72,13 @@ export default function UsersTable({
         <p className="muted-text mod-loading-text" role="status">
           Loading users...
         </p>
+      ) : loadFailed ? (
+        <div className="mod-users-error" role="alert">
+          <p className="muted-text">Could not load users for this page.</p>
+          <button type="button" className="btn-mod role-toggle" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
       ) : users.length === 0 ? (
         <p className="muted-text mod-empty-text">No users found.</p>
       ) : (

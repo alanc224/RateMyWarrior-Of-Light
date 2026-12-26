@@ -534,3 +534,111 @@ func TestPooledGzipReadCloser_ReadAfterClose(t *testing.T) {
 		t.Fatalf("expected io.ErrClosedPipe after Close, got %v", err)
 	}
 }
+
+func TestCacheRoundTripper_ErrDocumentTooLargePropagates(t *testing.T) {
+	oversize := make([]byte, MaxDocumentSize+1)
+	cache := &CacheRoundTripper{
+		MaxAge: time.Minute,
+		RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			resp := makeResponse(http.StatusOK, "")
+			resp.Body = io.NopCloser(bytes.NewReader(oversize))
+			return resp, nil
+		}),
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.test/too-large", nil)
+	if _, err := cache.RoundTrip(req); !errors.Is(err, ErrDocumentTooLarge) {
+		t.Fatalf("expected ErrDocumentTooLarge, got %v", err)
+	}
+}
+
+func TestCacheRoundTripper_CoalesceOnlyCancelsWhenAllWaitersDisconnect(t *testing.T) {
+	const targetURL = "https://example.test/coalesce-only"
+
+	// 1. Lone leader disconnects in MaxAge == 0 mode -> upstream fetch context is cancelled
+	upstreamStarted := make(chan struct{}, 1)
+	upstreamCancelled := make(chan struct{}, 1)
+	cache := &CacheRoundTripper{
+		MaxAge: 0,
+		RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			upstreamStarted <- struct{}{}
+			<-r.Context().Done()
+			upstreamCancelled <- struct{}{}
+			return nil, r.Context().Err()
+		}),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		_, err := cache.RoundTrip(req)
+		done <- err
+	}()
+	<-upstreamStarted
+	cancel()
+
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for lone leader, got %v", err)
+	}
+	select {
+	case <-upstreamCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream fetch was not cancelled after lone waiter disconnected in MaxAge=0 mode")
+	}
+
+	// 2. Leader disconnects while a follower is still waiting -> upstream fetch survives for follower
+	release := make(chan struct{})
+	cache2 := &CacheRoundTripper{
+		MaxAge: 0,
+		RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			<-release
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			return makeResponse(http.StatusOK, "for-follower"), nil
+		}),
+	}
+	lCtx, lCancel := context.WithCancel(context.Background())
+	lDone := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(lCtx, http.MethodGet, targetURL, nil)
+		_, err := cache2.RoundTrip(req)
+		lDone <- err
+	}()
+	waitForWaiters(t, cache2, targetURL, 0)
+
+	fBody := make(chan string, 1)
+	fErr := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, targetURL, nil)
+		resp, err := cache2.RoundTrip(req)
+		if err != nil {
+			fErr <- err
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			fErr <- err
+			return
+		}
+		fBody <- string(b)
+	}()
+	waitForWaiters(t, cache2, targetURL, 1)
+
+	lCancel()
+	if err := <-lDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected leader context.Canceled, got %v", err)
+	}
+	close(release)
+	select {
+	case err := <-fErr:
+		t.Fatalf("follower failed after leader cancelled: %v", err)
+	case body := <-fBody:
+		if body != "for-follower" {
+			t.Fatalf("unexpected follower body %q", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for follower")
+	}
+}

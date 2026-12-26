@@ -8,10 +8,11 @@ import './AdminDashboardPage.css';
 
 export default function AdminDashboardPage() {
   useDocumentTitle('Admin Dashboard');
-  const { getApiToken } = useApiToken();
+  const { userId, getApiToken } = useApiToken();
 
   const statsQuery = useQuery<AdminStats>({
-    queryKey: queryKeys.adminStats(),
+    queryKey: queryKeys.adminStats(userId ?? ''),
+    enabled: Boolean(userId),
     staleTime: 60 * 1000,
     queryFn: async ({ signal }) => {
       const token = await getApiToken();
@@ -41,6 +42,16 @@ export default function AdminDashboardPage() {
         <p className="muted-text" role="alert">
           Could not load statistics: {errorMessage}
         </p>
+        <button
+          type="button"
+          className="primary-btn"
+          disabled={statsQuery.isFetching}
+          onClick={() => {
+            void statsQuery.refetch();
+          }}
+        >
+          {statsQuery.isFetching ? 'Retrying...' : 'Retry'}
+        </button>
       </div>
     );
   }

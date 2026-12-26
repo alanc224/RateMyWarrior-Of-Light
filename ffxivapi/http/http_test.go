@@ -7,9 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +25,7 @@ type stubLodestoneClient struct {
 	html  string
 	err   error
 	block bool // wait for the request context to end
+	calls atomic.Int32
 }
 
 func (s *stubLodestoneClient) Request(query string) (io.ReadCloser, error) {
@@ -28,6 +33,7 @@ func (s *stubLodestoneClient) Request(query string) (io.ReadCloser, error) {
 }
 
 func (s *stubLodestoneClient) RequestContext(ctx context.Context, query string) (io.ReadCloser, error) {
+	s.calls.Add(1)
 	if s.block {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -65,8 +71,8 @@ func TestAPIKeyMethodAndPaginationValidation(t *testing.T) {
 	if rec := do(api, http.MethodGet, "/", ""); rec.Code != http.StatusOK || rec.Body.String() != "OK" {
 		t.Fatalf("expected 200 OK on GET /, got %d %q", rec.Code, rec.Body.String())
 	}
-	if rec := do(api, http.MethodHead, "/", ""); rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on HEAD /, got %d", rec.Code)
+	if rec := do(api, http.MethodHead, "/", ""); rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("expected 200 with empty body on HEAD /, got %d %q", rec.Code, rec.Body.String())
 	}
 
 	// Missing and wrong API keys rejected
@@ -77,9 +83,21 @@ func TestAPIKeyMethodAndPaginationValidation(t *testing.T) {
 		t.Fatalf("expected 401 with wrong API key, got %d", rec.Code)
 	}
 
-	// POST rejected on GET-only endpoint
+	// POST and HEAD rejected on GET-only scrape endpoints without calling upstream
 	if rec := do(api, http.MethodPost, "/character/search?name=Cloud", "secret-key"); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 for POST, got %d", rec.Code)
+	}
+	client := &stubLodestoneClient{html: zeroResultsHTML}
+	headAPI := newTestAPI(client)
+	headAPI.SetAPIKey("secret-key")
+	for _, target := range []string{"/character/search?name=Cloud", "/character/42"} {
+		rec := do(headAPI, http.MethodHead, target, "secret-key")
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
+			t.Fatalf("expected 405 Allow: GET for HEAD %s, got %d Allow=%q", target, rec.Code, rec.Header().Get("Allow"))
+		}
+	}
+	if got := client.calls.Load(); got != 0 {
+		t.Fatalf("HEAD on scrape endpoints must not invoke upstream, got %d calls", got)
 	}
 
 	// Unauthenticated requests to nonexistent or wrong-method paths still get 401 (no route probing)
@@ -87,8 +105,8 @@ func TestAPIKeyMethodAndPaginationValidation(t *testing.T) {
 		t.Fatalf("expected 401 on unauthenticated unknown route, got %d", rec.Code)
 	}
 
-	// Invalid pages rejected
-	for _, page := range []string{"0", "21", "abc"} {
+	// Invalid pages rejected (including signed, leading-zero, and whitespace values)
+	for _, page := range []string{"0", "21", "abc", "+1", "-1", "01", "%201", "1%20", "%20"} {
 		if rec := do(api, http.MethodGet, "/character/search?name=Cloud&page="+page, "secret-key"); rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for page=%s, got %d", page, rec.Code)
 		}
@@ -165,10 +183,12 @@ func TestSearchNameValidation(t *testing.T) {
 		}
 	}
 
-	// Reject junk queries, non-ASCII scripts, over-long words, 3-word queries, and invalid worlds
+	// Reject junk queries, pure punctuation, non-ASCII scripts, over-long words, 3-word queries, and invalid worlds
 	for _, target := range []string{
 		"/character/search?name=" + strings.Repeat("a", 16),
 		"/character/search?name=Cloud123",
+		"/character/search?name=---",
+		"/character/search?name=%27%27%27",
 		"/character/search?name=%E3%82%AF%E3%83%A9%E3%82%A6%E3%83%89",
 		"/character/search?name=Shin+Sakura+Extra",
 		"/character/search?name=Cloud&world=NotAWorld",
@@ -262,27 +282,157 @@ type fakeCooldown struct{ until time.Time }
 
 func (f fakeCooldown) CoolingDownUntil() time.Time { return f.until }
 
-func TestHealthReportsCooldown(t *testing.T) {
+func TestHealthAndStatusEndpoints(t *testing.T) {
 	api := newTestAPI(&stubLodestoneClient{html: zeroResultsHTML})
 	api.SetAPIKey("secret-key")
 
-	api.SetCooldownReporter(fakeCooldown{until: time.Now().Add(-time.Second)})
-	if rec := do(api, http.MethodGet, "/", ""); rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 after cooldown expired, got %d", rec.Code)
+	// /status requires API key authentication
+	if rec := do(api, http.MethodGet, "/status", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated GET /status, got %d", rec.Code)
+	}
+	if rec := do(api, http.MethodGet, "/status", "wrong-key"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong key GET /status, got %d", rec.Code)
 	}
 
+	// Expired cooldown -> both / and /status return 200 OK
+	api.SetCooldownReporter(fakeCooldown{until: time.Now().Add(-time.Second)})
+	if rec := do(api, http.MethodGet, "/", ""); rec.Code != http.StatusOK || rec.Body.String() != "OK" {
+		t.Fatalf("expected 200 OK on GET / after cooldown expired, got %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := do(api, http.MethodGet, "/status", "secret-key"); rec.Code != http.StatusOK || rec.Body.String() != "OK" {
+		t.Fatalf("expected 200 OK on GET /status after cooldown expired, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// Active cooldown -> / MUST stay 200 OK (liveness), while /status returns 503 + Retry-After + RATE LIMITED
 	api.SetCooldownReporter(fakeCooldown{until: time.Now().Add(10 * time.Second)})
-	rec := do(api, http.MethodGet, "/", "")
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 during cooldown, got %d", rec.Code)
+	if rec := do(api, http.MethodGet, "/", ""); rec.Code != http.StatusOK || rec.Body.String() != "OK" {
+		t.Fatalf("expected GET / to stay 200 OK during cooldown, got %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := do(api, http.MethodHead, "/", ""); rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("expected HEAD / to stay 200 with empty body during cooldown, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	rec := do(api, http.MethodGet, "/status", "secret-key")
+	if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != "RATE LIMITED" {
+		t.Fatalf("expected 503 RATE LIMITED on GET /status during cooldown, got %d %q", rec.Code, rec.Body.String())
 	}
 	if ra := rec.Header().Get("Retry-After"); ra != "10" && ra != "9" {
 		t.Fatalf("unexpected Retry-After %q", ra)
 	}
 
+	headStatus := do(api, http.MethodHead, "/status", "secret-key")
+	if headStatus.Code != http.StatusServiceUnavailable || headStatus.Body.Len() != 0 {
+		t.Fatalf("expected 503 with empty body on HEAD /status during cooldown, got %d %q", headStatus.Code, headStatus.Body.String())
+	}
+	if ra := headStatus.Header().Get("Retry-After"); ra != "10" && ra != "9" {
+		t.Fatalf("unexpected HEAD /status Retry-After %q", ra)
+	}
+
 	// Works with the real throttle as reporter
 	api.SetCooldownReporter(&lodestone.ThrottledRoundTripper{})
-	if rec := do(api, http.MethodHead, "/", ""); rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 with an idle throttle, got %d", rec.Code)
+	if rec := do(api, http.MethodHead, "/status", "secret-key"); rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("expected 200 with empty body on HEAD /status with idle throttle, got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRateLimit429EmitsRetryAfterDuringCooldown(t *testing.T) {
+	api := newTestAPI(&stubLodestoneClient{err: lodestone.HTTPError(http.StatusTooManyRequests)})
+	api.SetCooldownReporter(fakeCooldown{until: time.Now().Add(15 * time.Second)})
+
+	rec := do(api, http.MethodGet, "/character/42", "")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d", rec.Code)
+	}
+	if ra := rec.Header().Get("Retry-After"); ra != "15" && ra != "14" {
+		t.Fatalf("expected Retry-After ~15 on 429 during cooldown, got %q", ra)
+	}
+}
+
+type capturedRecord struct {
+	level slog.Level
+	msg   string
+	text  string
+}
+
+type captureHandler struct {
+	mu      sync.Mutex
+	records []capturedRecord
+}
+
+func (h *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
+	var b strings.Builder
+	b.WriteString(r.Message)
+	r.Attrs(func(a slog.Attr) bool {
+		b.WriteByte(' ')
+		b.WriteString(a.Key)
+		b.WriteByte('=')
+		b.WriteString(a.Value.String())
+		return true
+	})
+	h.mu.Lock()
+	h.records = append(h.records, capturedRecord{level: r.Level, msg: r.Message, text: b.String()})
+	h.mu.Unlock()
+	return nil
+}
+func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestLoggingLevelsAndRedaction(t *testing.T) {
+	prev := slog.Default()
+	cap := &captureHandler{}
+	slog.SetDefault(slog.New(cap))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	urlErr := &url.Error{
+		Op:  "Get",
+		URL: "https://eu.finalfantasyxiv.com/lodestone/character/?page=1&q=SecretQuery&worldname=Faerie",
+		Err: errors.New("connection reset"),
+	}
+	api := newTestAPI(&stubLodestoneClient{err: urlErr})
+	api.SetAPIKey("expected-secret")
+
+	// 1. Health probes (GET / and HEAD /) log at DEBUG, not INFO
+	do(api, http.MethodGet, "/", "")
+	do(api, http.MethodHead, "/", "")
+
+	// 2. 401 logs at WARN and never logs the supplied key
+	do(api, http.MethodGet, "/status", "wrong-secret-value-123")
+
+	// 3. Upstream error redacts raw ?q=... search queries from logs
+	if rec := do(api, http.MethodGet, "/character/search?name=SecretQuery&world=Faerie", "expected-secret"); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 from upstream urlErr, got %d", rec.Code)
+	}
+
+	cap.mu.Lock()
+	records := append([]capturedRecord(nil), cap.records...)
+	cap.mu.Unlock()
+
+	var sawHealthDebug, sawUnauthWarn, sawUpstreamErr bool
+	for _, rec := range records {
+		if strings.Contains(rec.text, "wrong-secret-value-123") {
+			t.Fatalf("supplied API key leaked into log: %s", rec.text)
+		}
+		if strings.Contains(rec.text, "SecretQuery") || strings.Contains(rec.text, "q=") {
+			t.Fatalf("raw search query leaked into log: %s", rec.text)
+		}
+		if rec.msg == "http request" && strings.Contains(rec.text, "path=/ ") {
+			if rec.level != slog.LevelDebug {
+				t.Fatalf("expected GET/HEAD / 200 to log at DEBUG, got %v (%s)", rec.level, rec.text)
+			}
+			sawHealthDebug = true
+		}
+		if rec.msg == "unauthenticated request" {
+			if rec.level != slog.LevelWarn {
+				t.Fatalf("expected 401 to log at WARN, got %v (%s)", rec.level, rec.text)
+			}
+			sawUnauthWarn = true
+		}
+		if rec.msg == "lodestone request failed" {
+			sawUpstreamErr = true
+		}
+	}
+	if !sawHealthDebug || !sawUnauthWarn || !sawUpstreamErr {
+		t.Fatalf("missing expected log records: healthDebug=%v unauthWarn=%v upstreamErr=%v", sawHealthDebug, sawUnauthWarn, sawUpstreamErr)
 	}
 }

@@ -149,6 +149,16 @@
   cursor: not-allowed;
 }
 
+.btn-mod.role-toggle {
+  background-color: #4a5568;
+  color: var(--color-text);
+}
+
+.btn-mod.delete {
+  background-color: var(--color-danger);
+  color: var(--color-text);
+}
+
 .review-world-tag {
   font-size: 0.8rem;
   color: var(--color-text-dashboard-muted);

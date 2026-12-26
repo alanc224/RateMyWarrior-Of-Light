@@ -36,6 +36,7 @@ function normalizeEmail(raw) {
         if (plus !== -1) local = local.slice(0, plus);
     }
 
+    if (!local) return cleaned;
     return `${local}@${domain}`;
 }
 

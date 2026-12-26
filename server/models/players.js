@@ -33,10 +33,9 @@ const playerSchema = new mongoose.Schema(
     { timestamps: true }
 );
 
-playerSchema.index({ server: 1, name: 1 });
 playerSchema.index({ firstLower: 1, lastLower: 1 });
 playerSchema.index({ serverLower: 1, firstLower: 1, lastLower: 1 });
-playerSchema.index({ updatedAt: 1 });
+playerSchema.index({ updatedAt: 1, _id: 1 });
 
 const Character = mongoose.model('Character', playerSchema);
 Character.characterIndexFields = characterIndexFields;

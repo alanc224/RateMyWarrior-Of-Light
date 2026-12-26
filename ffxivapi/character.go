@@ -135,81 +135,112 @@ func (api *FFXIVAPI) CharacterContext(ctx context.Context, id int) (*Character, 
 	return api.fetchCharacter(ctx, id, false)
 }
 
-// CharacterSummaryContext returns only the lightweight identity fields (ID, Name, World, Avatar),
-// skipping expensive DOM scans for ClassJobs, Grand Company, Free Company, and Portrait.
+func cloneCharacter(c *Character) *Character {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	if c.ClassJobs != nil {
+		cp.ClassJobs = make([]ClassJob, len(c.ClassJobs))
+		copy(cp.ClassJobs, c.ClassJobs)
+	}
+	return &cp
+}
+
+func summarizeCharacter(c *Character) *Character {
+	if c == nil {
+		return nil
+	}
+	return &Character{
+		ParsedAt: c.ParsedAt,
+		ID:       c.ID,
+		World:    c.World,
+		Avatar:   c.Avatar,
+		Name:     c.Name,
+	}
+}
+
+// CharacterSummaryContext returns a lightweight summary copy containing only identity fields
+// (ID, Name, World, Avatar, ParsedAt), while sharing the unified parsed character cache entry.
 func (api *FFXIVAPI) CharacterSummaryContext(ctx context.Context, id int) (*Character, error) {
 	return api.fetchCharacter(ctx, id, true)
 }
 
 func (api *FFXIVAPI) fetchCharacter(ctx context.Context, id int, summaryOnly bool) (*Character, error) {
-	fullKey := fmt.Sprintf("full:%d", id)
-	summaryKey := fmt.Sprintf("summary:%d", id)
+	full, err := api.fetchFullCharacter(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if summaryOnly {
+		return summarizeCharacter(full), nil
+	}
+	return cloneCharacter(full), nil
+}
+
+func (api *FFXIVAPI) fetchFullCharacter(ctx context.Context, id int) (*Character, error) {
+	cacheKey := strconv.Itoa(id)
 	if api.CacheTTL > 0 {
 		api.ensureCaches()
-		// A cached full character satisfies both full and summary lookups
-		if cached, ok := api.charCache.get(fullKey); ok {
+		if cached, ok := api.charCache.get(cacheKey); ok {
 			return cached, nil
 		}
-		if summaryOnly {
-			if cached, ok := api.charCache.get(summaryKey); ok {
+	}
+
+	return api.charFlight.do(ctx, cacheKey, func(workCtx context.Context) (*Character, error) {
+		if api.CacheTTL > 0 {
+			api.ensureCaches()
+			if cached, ok := api.charCache.get(cacheKey); ok {
 				return cached, nil
 			}
 		}
-	}
 
-	query := fmt.Sprintf("/lodestone/character/%d/", id)
-	doc, err := api.lodestone(ctx, query)
-	if err != nil {
-		return nil, fmt.Errorf("character %d: %w", id, err)
-	}
+		query := fmt.Sprintf("/lodestone/character/%d/", id)
+		doc, err := api.lodestone(workCtx, query)
+		if err != nil {
+			return nil, fmt.Errorf("character %d: %w", id, err)
+		}
 
-	name := strings.TrimSpace(doc.Find(".frame__chara__name").First().Text())
-	if name == "" {
-		return nil, fmt.Errorf("character %d: %w", id, api.parseFailure(query, "missing character profile"))
-	}
+		name := strings.TrimSpace(doc.Find(".frame__chara__name").First().Text())
+		if name == "" {
+			return nil, fmt.Errorf("character %d: %w", id, api.parseFailure(query, "missing character profile"))
+		}
 
-	character := &Character{
-		ID:       id,
-		ParsedAt: time.Now().UTC(),
-		Name:     name,
-		World:    strings.TrimSpace(doc.Find(".frame__chara__world").First().Text()),
-		Avatar:   doc.Find(".frame__chara__face > img").First().AttrOr("src", ""),
-	}
+		character := &Character{
+			ID:       id,
+			ParsedAt: time.Now().UTC(),
+			Name:     name,
+			World:    strings.TrimSpace(doc.Find(".frame__chara__world").First().Text()),
+			Avatar:   doc.Find(".frame__chara__face > img").First().AttrOr("src", ""),
+		}
 
-	if summaryOnly {
+		activeIcon := doc.Find(".character__class_icon > img").First().AttrOr("src", "")
+		level := firstInt(doc.Find(".character__class__data > p").First().Text())
+		character.ClassJobs = append(character.ClassJobs, ClassJob{
+			Name:  findActiveJobName(doc, activeIcon),
+			Level: level,
+		})
+
+		character.Portrait = doc.Find(".character__detail__image > a > img").First().AttrOr("src", "")
+		character.Nameday = strings.TrimSpace(doc.Find(".character-block__birth").First().Text())
+
+		details := doc.Find(".character__profile__data__detail").Children()
+		character.City = strings.TrimSpace(details.Eq(2).Find(".character-block__name").First().Text())
+
+		gcText := strings.TrimSpace(details.Eq(3).Find(".character-block__name").First().Text())
+		if gcName, gcRank, ok := strings.Cut(gcText, "/"); ok {
+			character.GC.Name = strings.TrimSpace(gcName)
+			character.GC.Rank = strings.TrimSpace(gcRank)
+		}
+
+		fc := doc.Find(".character__freecompany__name").Find("a").First()
+		if fcID := parseTrailingNumericID(fc.AttrOr("href", "")); fcID != "" {
+			character.FC.Name = strings.TrimSpace(fc.Text())
+			character.FC.ID = fcID
+		}
+
 		if api.CacheTTL > 0 {
-			api.charCache.set(summaryKey, character, api.CacheTTL)
+			api.charCache.set(cacheKey, character, api.CacheTTL)
 		}
 		return character, nil
-	}
-
-	activeIcon := doc.Find(".character__class_icon > img").First().AttrOr("src", "")
-	level := firstInt(doc.Find(".character__class__data > p").First().Text())
-	character.ClassJobs = append(character.ClassJobs, ClassJob{
-		Name:  findActiveJobName(doc, activeIcon),
-		Level: level,
 	})
-
-	character.Portrait = doc.Find(".character__detail__image > a > img").First().AttrOr("src", "")
-	character.Nameday = strings.TrimSpace(doc.Find(".character-block__birth").First().Text())
-
-	details := doc.Find(".character__profile__data__detail").Children()
-	character.City = strings.TrimSpace(details.Eq(2).Find(".character-block__name").First().Text())
-
-	gcText := strings.TrimSpace(details.Eq(3).Find(".character-block__name").First().Text())
-	if gcName, gcRank, ok := strings.Cut(gcText, "/"); ok {
-		character.GC.Name = strings.TrimSpace(gcName)
-		character.GC.Rank = strings.TrimSpace(gcRank)
-	}
-
-	fc := doc.Find(".character__freecompany__name").Find("a").First()
-	if fcID := parseTrailingNumericID(fc.AttrOr("href", "")); fcID != "" {
-		character.FC.Name = strings.TrimSpace(fc.Text())
-		character.FC.ID = fcID
-	}
-
-	if api.CacheTTL > 0 {
-		api.charCache.set(fullKey, character, api.CacheTTL)
-	}
-	return character, nil
 }

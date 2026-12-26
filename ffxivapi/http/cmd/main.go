@@ -66,6 +66,7 @@ func initLogger() {
 
 // resolveAPIKey enforces fail-closed startup unless anonymous access is explicitly opted in.
 func resolveAPIKey(key string, allowAnonymous bool) (string, error) {
+	key = strings.TrimSpace(key)
 	if key != "" {
 		return key, nil
 	}
@@ -183,6 +184,7 @@ func main() {
 	s := &http.Server{
 		Addr:              addr,
 		Handler:           h,
+		MaxHeaderBytes:    16 << 10,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      60 * time.Second,

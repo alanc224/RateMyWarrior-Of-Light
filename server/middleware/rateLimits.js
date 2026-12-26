@@ -37,6 +37,9 @@ module.exports = {
     // Safety net for every /api route
     apiLimiter: createLimiter('api', 300, MINUTE, 'Too many requests. Please slow down.'),
 
+    // Caps incoming Clerk/Svix webhook floods before raw body parsing and HMAC verification
+    webhookLimiter: createLimiter('webhook', 120, MINUTE, 'Too many webhook requests.'),
+
     // Protects the Lodestone scraper proxy from search floods
     searchLimiter: createLimiter('search', 30, MINUTE, 'Too many search requests. Please try again later.'),
 

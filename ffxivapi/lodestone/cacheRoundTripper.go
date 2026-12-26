@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -21,6 +22,9 @@ const (
 	defaultMaxCacheBytes   = 64 << 20 // 64 MiB of compressed bodies
 	maxErrorBodySize       = 64 << 10 // 64 KiB of non-200 bodies kept for coalesced callers
 )
+
+// ErrDocumentTooLarge is returned when a Lodestone response exceeds MaxDocumentSize.
+var ErrDocumentTooLarge = errors.New("lodestone document too large")
 
 var (
 	gzipWriterPool = sync.Pool{
@@ -58,7 +62,9 @@ type sharedResponse struct {
 
 type inflightCall struct {
 	done    chan struct{}
-	waiters int // callers joined after the leader; guarded by CacheRoundTripper.mu
+	waiters int                // callers joined after the leader; guarded by CacheRoundTripper.mu
+	active  int                // currently waiting callers (leader + followers); guarded by CacheRoundTripper.mu
+	cancel  context.CancelFunc // cancels the shared upstream fetch context
 	resp    *sharedResponse
 	err     error
 }
@@ -90,7 +96,10 @@ func compressBody(body []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	gw := gzipWriterPool.Get().(*gzip.Writer)
 	gw.Reset(&buf)
-	defer gzipWriterPool.Put(gw)
+	defer func() {
+		gw.Reset(io.Discard)
+		gzipWriterPool.Put(gw)
+	}()
 
 	if _, err := gw.Write(body); err != nil {
 		_ = gw.Close()
@@ -149,10 +158,7 @@ func buildSharedResponse(shared *sharedResponse, req *http.Request) *http.Respon
 }
 
 func formatLogPath(rq *http.Request) string {
-	if rq.URL.RawQuery == "" {
-		return rq.URL.Path
-	}
-	return rq.URL.Path + "?" + rq.URL.RawQuery
+	return rq.URL.Path
 }
 
 // CacheRoundTripper caches HTTP 200 GET responses in memory (gzip-compressed) with TTL + LRU
@@ -178,6 +184,14 @@ func (crt *CacheRoundTripper) baseTransport() http.RoundTripper {
 		return crt.RoundTripper
 	}
 	return http.DefaultTransport
+}
+
+// CoolingDownUntil delegates to the underlying transport when it tracks upstream rate-limit cooldowns.
+func (crt *CacheRoundTripper) CoolingDownUntil() time.Time {
+	if cr, ok := crt.baseTransport().(interface{ CoolingDownUntil() time.Time }); ok {
+		return cr.CoolingDownUntil()
+	}
+	return time.Time{}
 }
 
 func (crt *CacheRoundTripper) maxEntries() int {
@@ -310,11 +324,24 @@ func (crt *CacheRoundTripper) RoundTrip(rq *http.Request) (*http.Response, error
 		}
 	}
 
+	var (
+		clonedReq  *http.Request
+		cancelLead context.CancelFunc
+	)
 	call, joined := crt.inflight[url]
 	if joined {
 		call.waiters++
+		call.active++
 	} else {
-		call = &inflightCall{done: make(chan struct{})}
+		var leadCtx context.Context
+		leadCtx, cancelLead = leaderContext(rq)
+		// Clone synchronously before spawning the fetch goroutine so caller reuse of rq cannot race
+		clonedReq = rq.Clone(leadCtx)
+		call = &inflightCall{
+			done:   make(chan struct{}),
+			active: 1,
+			cancel: cancelLead,
+		}
 		crt.inflight[url] = call
 	}
 	crt.mu.Unlock()
@@ -323,14 +350,24 @@ func (crt *CacheRoundTripper) RoundTrip(rq *http.Request) (*http.Response, error
 		if debugEnabled {
 			slog.Debug("cache miss", "path", formatLogPath(rq))
 		}
-		// The shared fetch runs detached from the leader's cancellation so a leader disconnect
-		// doesn't abort healthy coalesced followers; it still populates the cache.
-		go crt.fetch(baseRT, url, rq, call)
+		// The shared fetch runs detached from any single caller's cancellation so a leader disconnect
+		// doesn't abort healthy coalesced followers; in coalesce-only mode (MaxAge <= 0) it cancels
+		// if every active waiter disconnects.
+		go crt.fetch(baseRT, url, clonedReq, cancelLead, call)
 	}
 
 	select {
 	case <-call.done:
 	case <-rq.Context().Done():
+		crt.mu.Lock()
+		call.active--
+		if call.active == 0 && crt.MaxAge <= 0 {
+			if crt.inflight[url] == call {
+				delete(crt.inflight, url)
+			}
+			call.cancel()
+		}
+		crt.mu.Unlock()
 		return nil, rq.Context().Err()
 	}
 
@@ -355,18 +392,18 @@ func leaderContext(rq *http.Request) (context.Context, context.CancelFunc) {
 }
 
 // fetch performs the shared upstream request for a coalesced URL and publishes the buffered result.
-func (crt *CacheRoundTripper) fetch(baseRT http.RoundTripper, url string, rq *http.Request, call *inflightCall) {
+func (crt *CacheRoundTripper) fetch(baseRT http.RoundTripper, url string, rq *http.Request, cancelLead context.CancelFunc, call *inflightCall) {
 	defer func() {
 		crt.mu.Lock()
-		delete(crt.inflight, url)
+		if crt.inflight[url] == call {
+			delete(crt.inflight, url)
+		}
 		crt.mu.Unlock()
+		cancelLead()
 		close(call.done)
 	}()
 
-	leadCtx, cancelLead := leaderContext(rq)
-	defer cancelLead()
-
-	response, err := baseRT.RoundTrip(rq.Clone(leadCtx))
+	response, err := baseRT.RoundTrip(rq)
 	if err != nil {
 		call.err = err
 		return
@@ -387,7 +424,7 @@ func (crt *CacheRoundTripper) fetch(baseRT http.RoundTripper, url string, rq *ht
 			return
 		}
 		if int64(len(body)) > limit {
-			call.err = fmt.Errorf("lodestone response exceeded %d bytes", limit)
+			call.err = fmt.Errorf("%w: exceeded %d bytes", ErrDocumentTooLarge, limit)
 			return
 		}
 	} else if int64(len(body)) > limit {

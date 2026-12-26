@@ -3,6 +3,7 @@ const { searchLimiter, worldlessSearchLimiter } = require('../middleware/rateLim
 const { fetchProxyJson, ProxyHttpError } = require('../services/proxy');
 const { upsertSearchCharacters } = require('../services/characters');
 const { isValidSearchName, normalizeValidWorld } = require('../utils/validation');
+const { logger } = require('../utils/logger');
 const {
     makeSearchCacheKey,
     getCachedSearch,
@@ -134,7 +135,10 @@ router.get('/', searchLimiter, worldlessSearchLimiter, async (req, res) => {
         recordSearchStat(wasCoalesced);
         res.json(payload);
     } catch (error) {
-        console.error('Error fetching from ffxivapi:', error.status || error.message);
+        logger.error('proxy_search_failed', {
+            status: error.status || 0,
+            error: error.message
+        });
         sendSearchError(res, error);
     }
 });

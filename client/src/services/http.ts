@@ -1,6 +1,6 @@
-const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL ??
-  import.meta.env.VITE_ENVIRONMENT ??
+export const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL?.trim() ||
+  import.meta.env.VITE_ENVIRONMENT?.trim() ||
   ''
 ).replace(/\/+$/, '');
 

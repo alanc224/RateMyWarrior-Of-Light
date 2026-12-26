@@ -13,14 +13,25 @@ const { flushStats, getPendingStats } = require('../services/searchCache');
 const USER_COUNT_CACHE_MS = 60 * 1000;
 let cachedUserCount = null;
 let cachedUserCountAt = 0;
+let inFlightUserCount = null;
 
 async function getUserCount() {
     if (cachedUserCount !== null && Date.now() - cachedUserCountAt < USER_COUNT_CACHE_MS) {
         return cachedUserCount;
     }
-    cachedUserCount = await clerkClient.users.getCount();
-    cachedUserCountAt = Date.now();
-    return cachedUserCount;
+    if (!inFlightUserCount) {
+        inFlightUserCount = clerkClient.users
+            .getCount()
+            .then((count) => {
+                cachedUserCount = count;
+                cachedUserCountAt = Date.now();
+                return count;
+            })
+            .finally(() => {
+                inFlightUserCount = null;
+            });
+    }
+    return inFlightUserCount;
 }
 
 router.get('/stats', async (req, res) => {
@@ -29,8 +40,8 @@ router.get('/stats', async (req, res) => {
     const [persistedStats, userCount, openReports, totalReviews, apiGateStatus] = await Promise.all([
         StatsModel.findOne({}).lean(),
         getUserCount(),
-        ReportModel.countDocuments(),
-        ReviewModel.countDocuments(),
+        ReportModel.estimatedDocumentCount(),
+        ReviewModel.estimatedDocumentCount(),
         checkProxyHealth()
     ]);
 

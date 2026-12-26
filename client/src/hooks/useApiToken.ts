@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 import { useAuth } from '@clerk/clerk-react';
 
 export function useApiToken() {
-  const { getToken, isSignedIn, isLoaded } = useAuth();
+  const { getToken, isSignedIn, isLoaded, userId } = useAuth();
 
   const getApiToken = useCallback(() => getToken({ template: 'api-template' }), [getToken]);
 
@@ -14,5 +14,5 @@ export function useApiToken() {
     return token;
   }, [getToken]);
 
-  return { getApiToken, requireApiToken, isSignedIn, isLoaded };
+  return { getApiToken, requireApiToken, isSignedIn, isLoaded, userId };
 }

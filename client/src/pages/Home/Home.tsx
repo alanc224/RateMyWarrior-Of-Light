@@ -83,9 +83,9 @@ function Home() {
           <h1>Search for a Player</h1>
 
           <div className="search-step">
-            <label id="home-world-label" className="search-label" htmlFor="home-world-trigger">
+            <span id="home-world-label" className="search-label">
               Select World (optional)
-            </label>
+            </span>
             <WorldSelector
               id="home-world-trigger"
               ariaLabelledBy="home-world-label"

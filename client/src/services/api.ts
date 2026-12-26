@@ -605,14 +605,41 @@ export async function deleteModUser(userId: string, token: string): Promise<void
   });
 }
 
+const VALID_API_GATE_STATUSES: ReadonlySet<string> = new Set([
+  'ONLINE',
+  'DEGRADED',
+  'OFFLINE',
+  'RATE_LIMITED',
+]);
+
+function isFiniteNonNegativeNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
 export async function fetchAdminStats(token: string, signal?: AbortSignal): Promise<AdminStats> {
   const data = await apiRequestWithBody('/api/admin/stats', {
     token,
     signal,
     fallbackError: 'Failed to load statistics.',
   });
-  if (!isRecord(data)) {
+  if (
+    !isRecord(data) ||
+    !isFiniteNonNegativeNumber(data.totalUsers) ||
+    !isFiniteNonNegativeNumber(data.characterLookups) ||
+    !isFiniteNonNegativeNumber(data.totalReviews) ||
+    !isFiniteNonNegativeNumber(data.cacheHitRate) ||
+    !isFiniteNonNegativeNumber(data.openReports) ||
+    typeof data.apiGateStatus !== 'string' ||
+    !VALID_API_GATE_STATUSES.has(data.apiGateStatus)
+  ) {
     throw new Error('Received invalid statistics from the server.');
   }
-  return data as unknown as AdminStats;
+  return {
+    totalUsers: data.totalUsers,
+    characterLookups: data.characterLookups,
+    totalReviews: data.totalReviews,
+    apiGateStatus: data.apiGateStatus as AdminStats['apiGateStatus'],
+    cacheHitRate: data.cacheHitRate,
+    openReports: data.openReports,
+  };
 }

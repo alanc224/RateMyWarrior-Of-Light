@@ -7,6 +7,7 @@ const BlockedEmail = require('../models/blockedEmail');
 const UserModel = require('../models/users');
 const { isValidClerkUserId, isValidObjectId } = require('../utils/validation');
 const { normalizeEmail } = require('../utils/email');
+const { logger } = require('../utils/logger');
 const {
     deleteReviewsByIds,
     removeAllActivityForUser,
@@ -66,6 +67,8 @@ async function getTargetClerkUser(id, res) {
     }
 }
 
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 router.get('/users', async (req, res) => {
     const rawLimit = Number.parseInt(String(req.query.limit ?? DEFAULT_USER_LIMIT), 10);
     const rawOffset = Number.parseInt(String(req.query.offset ?? 0), 10);
@@ -79,19 +82,44 @@ router.get('/users', async (req, res) => {
         return res.status(400).json({ error: 'Only administrators can search by email address.' });
     }
 
+    // For non-admin searches with a query, search the local UserModel (which never stores emails)
+    // so Clerk's email-inclusive totalCount cannot act as an email-prefix oracle or skew pagination.
+    if (!isAdmin && query) {
+        const regex = new RegExp(escapeRegex(query), 'i');
+        const filter = { $or: [{ username: regex }, { clerkId: regex }] };
+        const [localUsers, totalCount] = await Promise.all([
+            UserModel.find(filter, 'clerkId username banned').sort({ _id: -1 }).skip(offset).limit(limit).lean(),
+            UserModel.countDocuments(filter)
+        ]);
+        const clerkById = new Map();
+        if (localUsers.length > 0) {
+            const clerkPage = await clerkClient.users.getUserList({
+                userId: localUsers.map((u) => u.clerkId),
+                limit: localUsers.length
+            });
+            for (const cu of clerkPage.data || []) {
+                clerkById.set(cu.id, cu);
+            }
+        }
+        return res.json({
+            users: localUsers.map((u) => {
+                const cu = clerkById.get(u.clerkId);
+                return {
+                    id: u.clerkId,
+                    username: cu ? usernameFor(cu) : u.username,
+                    role: cu?.publicMetadata?.role || 'user',
+                    status: (cu ? cu.banned : u.banned) ? 'banned' : 'active'
+                };
+            }),
+            totalCount,
+            limit,
+            offset
+        });
+    }
+
     const { users, totalCount } = await listClerkUsers({ limit, offset, query });
-    // For moderators, only return rows that matched on public profile fields (not on a private email)
-    const lowered = query.toLowerCase();
-    const visibleUsers =
-        isAdmin || !lowered
-            ? users
-            : users.filter((u) =>
-                  [u.id, u.username, u.firstName, u.lastName, usernameFor(u)].some(
-                      (v) => typeof v === 'string' && v.toLowerCase().includes(lowered)
-                  )
-              );
     res.json({
-        users: visibleUsers.map((u) => ({
+        users: users.map((u) => ({
             id: u.id,
             username: usernameFor(u),
             // Email addresses are only shown to administrators
@@ -188,20 +216,20 @@ router.delete('/users/:id', requireAdmin, validateTargetUser, async (req, res) =
         ...new Set((targetUser.emailAddresses || []).map((e) => normalizeEmail(e.emailAddress)).filter(Boolean))
     ];
     const newlyBlocked = [];
-    for (const email of emails) {
-        const result = await BlockedEmail.updateOne(
-            { email },
-            { $setOnInsert: { email, reason: 'Account terminated by admin', dateBlocked: new Date() } },
-            { upsert: true }
-        );
-        if (result.upsertedCount > 0) newlyBlocked.push(email);
-    }
-
     try {
+        for (const email of emails) {
+            const result = await BlockedEmail.updateOne(
+                { email },
+                { $setOnInsert: { email, reason: 'Account terminated by admin', dateBlocked: new Date() } },
+                { upsert: true }
+            );
+            if (result.upsertedCount > 0) newlyBlocked.push(email);
+        }
+
         await clerkClient.users.deleteUser(id);
         markUserDeleted(id);
     } catch (deleteError) {
-        // Undo the block so a failed deletion doesn't leave a live account with blocked emails
+        // Undo any newly inserted blocks so a failed deletion doesn't leave a live account with blocked emails
         if (newlyBlocked.length > 0) {
             await BlockedEmail.deleteMany({ email: { $in: newlyBlocked } }).catch(() => {});
         }
@@ -214,7 +242,7 @@ router.delete('/users/:id', requireAdmin, validateTargetUser, async (req, res) =
         forgetUsername(id);
     } catch (cleanupError) {
         // The user.deleted webhook will retry this cleanup
-        console.error('Cleanup after account deletion failed:', cleanupError.message);
+        logger.error('account_delete_cleanup_failed', { error: cleanupError.message });
     }
 
     res.json({ message: 'Account deleted.' });

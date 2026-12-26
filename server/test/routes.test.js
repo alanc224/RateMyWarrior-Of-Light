@@ -305,8 +305,8 @@ test('Mod/Admin routes enforce RBAC, hide emails from mods, cache role lookups, 
     });
     t.mock.method(clerkClient.users, 'getCount', async () => 42);
     t.mock.method(StatsModel, 'findOne', () => ({ lean: async () => ({ totalLookups: 10, cacheHits: 5 }) }));
-    t.mock.method(ReportModel, 'countDocuments', async () => 2);
-    t.mock.method(ReviewModel, 'countDocuments', async () => 15);
+    t.mock.method(ReportModel, 'estimatedDocumentCount', async () => 2);
+    t.mock.method(ReviewModel, 'estimatedDocumentCount', async () => 15);
     t.mock.method(proxyService, 'checkProxyHealth', async () => 'ONLINE');
     t.mock.method(UserModel, 'updateOne', async () => ({ acknowledged: true }));
 

@@ -1,7 +1,17 @@
 import React from 'react';
 import { NavLink, Navigate, useLocation } from 'react-router-dom';
 import { useUserRole } from '../hooks/useUserRole';
+import {
+  loadUserProfilePage,
+  loadModToolsPage,
+  loadAdminDashboardPage,
+  prefetchRoute,
+} from '../routes/lazyPages';
 import './DashboardLayout.css';
+
+const prefetchProfile = () => prefetchRoute(loadUserProfilePage);
+const prefetchModTools = () => prefetchRoute(loadModToolsPage);
+const prefetchAdminDashboard = () => prefetchRoute(loadAdminDashboardPage);
 
 const DashboardLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const location = useLocation();
@@ -30,9 +40,23 @@ const DashboardLayout: React.FC<{ children: React.ReactNode }> = ({ children }) 
           </div>
 
           <nav className="sidebar-nav" aria-label="Dashboard navigation">
-            <NavLink to="/profile">My Profile</NavLink>
-            {isStaff && <NavLink to="/mod-panel">Moderator Tools</NavLink>}
-            {isAdmin && <NavLink to="/admin-panel">Admin Dashboard</NavLink>}
+            <NavLink to="/profile" onMouseEnter={prefetchProfile} onFocus={prefetchProfile}>
+              My Profile
+            </NavLink>
+            {isStaff && (
+              <NavLink to="/mod-panel" onMouseEnter={prefetchModTools} onFocus={prefetchModTools}>
+                Moderator Tools
+              </NavLink>
+            )}
+            {isAdmin && (
+              <NavLink
+                to="/admin-panel"
+                onMouseEnter={prefetchAdminDashboard}
+                onFocus={prefetchAdminDashboard}
+              >
+                Admin Dashboard
+              </NavLink>
+            )}
           </nav>
         </aside>
 

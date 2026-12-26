@@ -4,10 +4,15 @@ const ReportModel = require('../models/report');
 const UserModel = require('../models/users');
 const UserVoteModel = require('../models/userVote');
 const { allGlobalUserHashes, allVoteHashes } = require('../utils/hashing');
+const { logger } = require('../utils/logger');
 
 const CLEANUP_DEDUP_TTL_MS = 5 * 60 * 1000;
+const MAX_CLEANED_ENTRIES = 2000;
 const recentlyCleanedUsers = new Map();
 const inFlightCleanups = new Map();
+// Serialized background queue for legacy O(N) vote sweeps so bulk deletions can't run concurrent scans
+// and graceful shutdown can wait for in-flight sweeps to finish.
+let legacySweepTail = Promise.resolve();
 
 function wasRecentlyCleaned(userId) {
     const expiresAt = recentlyCleanedUsers.get(userId);
@@ -24,7 +29,27 @@ function markCleaned(userId) {
     for (const [key, exp] of recentlyCleanedUsers.entries()) {
         if (now > exp) recentlyCleanedUsers.delete(key);
     }
+    recentlyCleanedUsers.delete(userId);
+    while (recentlyCleanedUsers.size >= MAX_CLEANED_ENTRIES) {
+        recentlyCleanedUsers.delete(recentlyCleanedUsers.keys().next().value);
+    }
     recentlyCleanedUsers.set(userId, now + CLEANUP_DEDUP_TTL_MS);
+}
+
+function enqueueLegacyVoteSweep(userId, handledIds) {
+    const run = async () => {
+        try {
+            await removeLegacyVotesForUser(userId, handledIds);
+        } catch (err) {
+            logger.error('legacy_vote_sweep_failed', { error: err.message });
+        }
+    };
+    legacySweepTail = legacySweepTail.then(run, run);
+    return legacySweepTail;
+}
+
+async function drainBackgroundSweeps() {
+    await legacySweepTail;
 }
 
 // Deletes reviews along with every report and vote-index entry that points at them
@@ -137,11 +162,7 @@ async function removeAllVotesForUser(userId) {
             .trim()
             .toLowerCase() === 'true';
     if (!skipLegacy && mongoose.connection.readyState === 1) {
-        setImmediate(() => {
-            removeLegacyVotesForUser(userId, handledIds).catch((err) => {
-                console.error('Background legacy vote sweep failed:', err.message);
-            });
-        });
+        enqueueLegacyVoteSweep(userId, handledIds);
     }
 
     return handledIds.size;
@@ -174,29 +195,42 @@ async function removeAllActivityForUser(userId) {
  * persist the review author's username. For moderation, author usernames are resolved in memory
  * with the server's SALT, so a database dump alone can never link reviews to user accounts.
  *
- * The hash -> { clerkId, username } index is built with one scan of the users collection and kept
+ * The hash -> username index is built with one scan of the users collection and kept
  * up to date by the Clerk webhooks; it is rebuilt when stale or when an unknown hash is requested
- * (at most once per USERNAME_INDEX_MIN_REBUILD_MS).
+ * (at most once per USERNAME_INDEX_MIN_REBUILD_MS). Concurrent webhook mutations during an
+ * in-flight rebuild are buffered and replayed onto the new map before swapping.
  */
 const USERNAME_INDEX_TTL_MS = 30 * 60 * 1000;
 const USERNAME_INDEX_MIN_REBUILD_MS = 60 * 1000;
 let usernameIndex = new Map();
 let usernameIndexBuiltAt = 0;
 let usernameIndexBuild = null;
+let pendingIndexOps = null;
 
 async function rebuildUsernameIndex() {
     if (usernameIndexBuild) return usernameIndexBuild;
+    const opsLog = [];
+    pendingIndexOps = opsLog;
     usernameIndexBuild = (async () => {
         const next = new Map();
         const cursor = UserModel.find({}, 'clerkId username').lean().batchSize(500).cursor();
         for await (const u of cursor) {
             for (const h of allGlobalUserHashes(u.clerkId)) {
-                next.set(h, { clerkId: u.clerkId, username: u.username });
+                next.set(h, u.username);
+            }
+        }
+        // Replay any webhook/moderation mutations that arrived while the scan was in flight
+        for (const op of opsLog) {
+            if (op.type === 'set') {
+                for (const h of op.hashes) next.set(h, op.username);
+            } else if (op.type === 'delete') {
+                for (const h of op.hashes) next.delete(h);
             }
         }
         usernameIndex = next;
         usernameIndexBuiltAt = Date.now();
     })().finally(() => {
+        if (pendingIndexOps === opsLog) pendingIndexOps = null;
         usernameIndexBuild = null;
     });
     return usernameIndexBuild;
@@ -204,6 +238,8 @@ async function rebuildUsernameIndex() {
 
 async function getUsernamesByGlobalHashes(hashes) {
     const wanted = [...new Set(hashes.filter(Boolean))];
+    if (wanted.length === 0) return new Map();
+
     const age = Date.now() - usernameIndexBuiltAt;
     const hasMissing = wanted.some((h) => !usernameIndex.has(h));
     if (age > USERNAME_INDEX_TTL_MS || (hasMissing && age > USERNAME_INDEX_MIN_REBUILD_MS)) {
@@ -211,8 +247,8 @@ async function getUsernamesByGlobalHashes(hashes) {
     }
     const result = new Map();
     for (const h of wanted) {
-        const entry = usernameIndex.get(h);
-        if (entry) result.set(h, entry.username);
+        const username = usernameIndex.get(h);
+        if (username) result.set(h, username);
     }
     return result;
 }
@@ -225,21 +261,30 @@ async function findUsernameByGlobalHash(hash) {
 // Keeps the in-memory index in sync with webhook/moderation updates
 function noteUsername(clerkId, username) {
     if (!clerkId || !username) return;
-    for (const h of allGlobalUserHashes(clerkId)) {
-        usernameIndex.set(h, { clerkId, username });
+    const hashes = allGlobalUserHashes(clerkId);
+    for (const h of hashes) {
+        usernameIndex.set(h, username);
+    }
+    if (pendingIndexOps) {
+        pendingIndexOps.push({ type: 'set', hashes, username });
     }
 }
 
 function forgetUsername(clerkId) {
     if (!clerkId) return;
-    for (const h of allGlobalUserHashes(clerkId)) {
+    const hashes = allGlobalUserHashes(clerkId);
+    for (const h of hashes) {
         usernameIndex.delete(h);
+    }
+    if (pendingIndexOps) {
+        pendingIndexOps.push({ type: 'delete', hashes });
     }
 }
 
 function clearUsernameIndex() {
     usernameIndex = new Map();
     usernameIndexBuiltAt = 0;
+    pendingIndexOps = null;
 }
 
 module.exports = {
@@ -247,6 +292,7 @@ module.exports = {
     removeAllActivityForUser,
     removeAllVotesForUser,
     removeLegacyVotesForUser,
+    drainBackgroundSweeps,
     findUsernameByGlobalHash,
     getUsernamesByGlobalHashes,
     noteUsername,

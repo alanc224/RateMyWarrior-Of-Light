@@ -173,11 +173,12 @@ function ResultsPage() {
             <p>{error}</p>
             <button
               type="button"
+              disabled={searchQuery.isFetching}
               onClick={() => {
                 void searchQuery.refetch();
               }}
             >
-              Retry
+              {searchQuery.isFetching ? 'Retrying...' : 'Retry'}
             </button>
           </div>
         )}

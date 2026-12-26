@@ -105,16 +105,6 @@
   color: var(--color-text);
 }
 
-.btn-mod.role-toggle {
-  background-color: #4a5568;
-  color: var(--color-text);
-}
-
-.btn-mod.delete {
-  background-color: var(--color-danger);
-  color: var(--color-text);
-}
-
 .btn-mod.ban {
   background-color: var(--color-warning);
   color: var(--color-bg-dashboard);
@@ -123,6 +113,18 @@
 .btn-mod.unban {
   background-color: var(--color-success);
   color: var(--color-bg-dashboard);
+}
+
+.mod-users-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding: 1rem 0;
+}
+
+.mod-users-error .muted-text {
+  margin: 0;
 }
 
 .status-tag {

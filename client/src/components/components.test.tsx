@@ -40,7 +40,7 @@ describe('RatingScale and RatingYesNo', () => {
     expect(onChange).toHaveBeenCalledWith(null);
   });
 
-  it('supports roving tabindex and arrow/Home/End keyboard navigation', () => {
+  it('supports roving tabindex and ARIA radiogroup keyboard navigation', () => {
     function ControlledRating() {
       const [val, setVal] = useState(2);
       return <RatingScale value={val} onChange={(next) => setVal(next ?? 0)} />;
@@ -55,6 +55,14 @@ describe('RatingScale and RatingYesNo', () => {
     expect(document.activeElement).toBe(radios[2]);
     expect(radios[2]).toHaveAttribute('aria-checked', 'true');
 
+    fireEvent.keyDown(radios[2], { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(radios[3]);
+    expect(radios[3]).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.keyDown(radios[3], { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(radios[2]);
+    expect(radios[2]).toHaveAttribute('aria-checked', 'true');
+
     fireEvent.keyDown(radios[2], { key: 'End' });
     expect(document.activeElement).toBe(radios[4]);
     expect(radios[4]).toHaveAttribute('aria-checked', 'true');
@@ -65,6 +73,12 @@ describe('RatingScale and RatingYesNo', () => {
 
     fireEvent.keyDown(radios[0], { key: 'ArrowLeft' });
     expect(document.activeElement).toBe(radios[4]);
+    expect(radios[4]).toHaveAttribute('aria-checked', 'true');
+
+    // Space and Enter check the focused radio without toggling it off
+    fireEvent.keyDown(radios[4], { key: ' ' });
+    expect(radios[4]).toHaveAttribute('aria-checked', 'true');
+    fireEvent.keyDown(radios[4], { key: 'Enter' });
     expect(radios[4]).toHaveAttribute('aria-checked', 'true');
   });
 
@@ -93,7 +107,7 @@ describe('ResultCard', () => {
 
     const link = screen.getByRole('link', { name: /Cloud Strife/i });
     expect(link).toHaveAttribute('href', '/detailpage/31688528');
-    expect(screen.getByRole('heading', { name: 'Cloud Strife' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 2, name: 'Cloud Strife' })).toBeInTheDocument();
     expect(screen.getByText('4.5')).toBeInTheDocument();
     expect(screen.getByText('(12)')).toBeInTheDocument();
   });
@@ -141,6 +155,30 @@ describe('Modal', () => {
     unmount();
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
+  });
+
+  it('focuses fallback heading when triggering element was removed from DOM', () => {
+    const main = document.createElement('main');
+    const heading = document.createElement('h1');
+    heading.textContent = 'My Profile';
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Delete Row';
+    main.appendChild(heading);
+    main.appendChild(trigger);
+    document.body.appendChild(main);
+    trigger.focus();
+
+    const { unmount } = render(
+      <Modal titleId="del-title" title="Delete" onClose={vi.fn()}>
+        <button type="button">Yes</button>
+      </Modal>
+    );
+
+    // Simulate deleting the row before the modal closes
+    trigger.remove();
+    unmount();
+    expect(document.activeElement).toBe(heading);
+    main.remove();
   });
 });
 
@@ -255,6 +293,47 @@ describe('CharacterSearchInput', () => {
     await new Promise((r) => setTimeout(r, 260));
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(screen.queryByRole('option')).not.toBeInTheDocument();
+  });
+
+  it('does not reopen stale prior-query suggestions after fast Enter and refocus', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify([{ id: '11', name: 'Yuna Braska', server: 'Faerie', portrait: '' }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const onSubmit = vi.fn();
+    const { rerender } = render(
+      <CharacterSearchInput
+        value="Yuna"
+        onChange={vi.fn()}
+        world="Faerie"
+        onSubmit={onSubmit}
+        onSelectSuggestion={vi.fn()}
+      />
+    );
+
+    const input = screen.getByRole('combobox');
+    fireEvent.focus(input);
+    await waitFor(() => expect(screen.getByRole('option', { name: /Yuna/i })).toBeInTheDocument());
+
+    // User types a new query and immediately hits Enter before the debounce fires
+    rerender(
+      <CharacterSearchInput
+        value="Auron"
+        onChange={vi.fn()}
+        world="Faerie"
+        onSubmit={onSubmit}
+        onSelectSuggestion={vi.fn()}
+      />
+    );
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+
+    fireEvent.blur(input);
+    fireEvent.focus(input);
+    expect(screen.queryByRole('option', { name: /Yuna/i })).not.toBeInTheDocument();
   });
 });
 

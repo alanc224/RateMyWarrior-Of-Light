@@ -1,5 +1,5 @@
-import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { dataCenters, allWorlds } from '../../data/worlds';
+import { useState, useRef, useEffect, useMemo, useCallback, useId } from 'react';
+import { dataCenters, findWorldByName } from '../../data/worlds';
 import './WorldSelector.css';
 
 interface WorldSelectorProps {
@@ -13,8 +13,22 @@ interface WorldSelectorProps {
 
 function regionForWorld(worldName: string): string {
   if (!worldName) return 'North America';
-  const found = allWorlds.find((w) => w.name.toLowerCase() === worldName.toLowerCase());
-  return found?.region || 'North America';
+  return findWorldByName(worldName)?.region || 'North America';
+}
+
+function isElementVisible(el: HTMLElement, boundary: HTMLElement): boolean {
+  let current: HTMLElement | null = el;
+  while (current && current !== boundary) {
+    if (current.hasAttribute('hidden') || current.getAttribute('aria-hidden') === 'true') {
+      return false;
+    }
+    const style = window.getComputedStyle(current);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+    current = current.parentElement;
+  }
+  return true;
 }
 
 function WorldSelector({
@@ -25,6 +39,10 @@ function WorldSelector({
   ariaLabel,
   ariaLabelledBy,
 }: WorldSelectorProps) {
+  const selectorId = useId();
+  const valueId = `${selectorId}-value`;
+  const tabPanelId = `${selectorId}-panel`;
+
   const [isOpen, setIsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRegion, setSelectedRegion] = useState<string>(() => regionForWorld(value));
@@ -32,6 +50,7 @@ function WorldSelector({
   const dialogRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const regionTabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const closeDropdown = useCallback((restoreFocus = false) => {
     setIsOpen(false);
@@ -59,11 +78,12 @@ function WorldSelector({
 
       if (event.key !== 'Tab' || !dialogRef.current) return;
 
+      const dialog = dialogRef.current;
       const focusable = Array.from(
-        dialogRef.current.querySelectorAll<HTMLElement>(
+        dialog.querySelectorAll<HTMLElement>(
           'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), [tabindex]:not([tabindex="-1"])'
         )
-      ).filter((el) => el.getAttribute('aria-hidden') !== 'true' && el.offsetParent !== null);
+      ).filter((el) => el.tabIndex >= 0 && isElementVisible(el, dialog));
 
       if (focusable.length === 0) {
         event.preventDefault();
@@ -75,11 +95,11 @@ function WorldSelector({
       const active = document.activeElement;
 
       if (event.shiftKey) {
-        if (active === first || !dialogRef.current.contains(active)) {
+        if (active === first || !dialog.contains(active)) {
           event.preventDefault();
           last.focus();
         }
-      } else if (active === last || !dialogRef.current.contains(active)) {
+      } else if (active === last || !dialog.contains(active)) {
         event.preventDefault();
         first.focus();
       }
@@ -100,18 +120,19 @@ function WorldSelector({
     }
   }, [isOpen]);
 
-  // Lock page scroll on mobile fullscreen overlay and release on resize above 768px or close
+  // Lock page scroll on mobile fullscreen overlay and restore previous overflowY on resize/close
   useEffect(() => {
     if (!isOpen) return;
 
+    const prevOverflowY = document.body.style.overflowY;
     const syncScrollLock = () => {
-      document.body.style.overflowY = window.innerWidth <= 768 ? 'hidden' : '';
+      document.body.style.overflowY = window.innerWidth <= 768 ? 'hidden' : prevOverflowY;
     };
     syncScrollLock();
     window.addEventListener('resize', syncScrollLock);
     return () => {
       window.removeEventListener('resize', syncScrollLock);
-      document.body.style.overflowY = '';
+      document.body.style.overflowY = prevOverflowY;
     };
   }, [isOpen]);
 
@@ -147,8 +168,36 @@ function WorldSelector({
   const regions = Object.keys(filteredData);
   const activeRegion = filteredData[selectedRegion] ? selectedRegion : regions[0];
   const displayValue = value || placeholder;
-  // Compose accessible name so screen readers hear both context and the currently selected world
-  const computedAriaLabel = ariaLabel ? `${ariaLabel}: ${displayValue}` : undefined;
+  const getRegionTabId = (region: string) =>
+    `${selectorId}-tab-${region.toLowerCase().replace(/\s+/g, '-')}`;
+
+  const handleRegionTabKeyDown = (
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    currentIndex: number
+  ) => {
+    if (regions.length === 0) return;
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') {
+      nextIndex = (currentIndex + 1) % regions.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (currentIndex - 1 + regions.length) % regions.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = regions.length - 1;
+    }
+    if (nextIndex === null) return;
+
+    event.preventDefault();
+    const nextRegion = regions[nextIndex];
+    setSelectedRegion(nextRegion);
+    regionTabRefs.current[nextRegion]?.focus();
+  };
+
+  // Compose accessible name so screen readers hear both context and the currently selected world once
+  const computedAriaLabelledBy = ariaLabelledBy ? `${ariaLabelledBy} ${valueId}` : undefined;
+  const computedAriaLabel =
+    !computedAriaLabelledBy && ariaLabel ? `${ariaLabel}: ${displayValue}` : undefined;
 
   return (
     <div className="world-selector" ref={dropdownRef}>
@@ -158,8 +207,8 @@ function WorldSelector({
         type="button"
         aria-haspopup="dialog"
         aria-expanded={isOpen}
+        aria-labelledby={computedAriaLabelledBy}
         aria-label={computedAriaLabel}
-        aria-describedby={ariaLabelledBy}
         className="world-selector__button"
         onClick={() => {
           if (isOpen) {
@@ -170,7 +219,9 @@ function WorldSelector({
           }
         }}
       >
-        <span className="world-selector__value">{displayValue}</span>
+        <span id={valueId} className="world-selector__value">
+          {displayValue}
+        </span>
         <span className="world-selector__arrow" aria-hidden="true">
           {isOpen ? '▲' : '▼'}
         </span>
@@ -219,14 +270,21 @@ function WorldSelector({
           {/* Region Tabs */}
           {regions.length > 0 && (
             <div className="world-selector__tabs" role="tablist" aria-label="Regions">
-              {regions.map((region) => (
+              {regions.map((region, index) => (
                 <button
                   key={region}
+                  ref={(el) => {
+                    regionTabRefs.current[region] = el;
+                  }}
+                  id={getRegionTabId(region)}
                   type="button"
                   role="tab"
                   aria-selected={activeRegion === region}
+                  aria-controls={tabPanelId}
+                  tabIndex={activeRegion === region ? 0 : -1}
                   className={`world-selector__tab ${activeRegion === region ? 'world-selector__tab--active' : ''}`}
                   onClick={() => setSelectedRegion(region)}
+                  onKeyDown={(e) => handleRegionTabKeyDown(e, index)}
                 >
                   {region}
                 </button>
@@ -235,7 +293,12 @@ function WorldSelector({
           )}
 
           {/* Data Centers and Worlds */}
-          <div className="world-selector__content" role="tabpanel">
+          <div
+            id={tabPanelId}
+            className="world-selector__content"
+            role="tabpanel"
+            aria-labelledby={activeRegion ? getRegionTabId(activeRegion) : undefined}
+          >
             {regions.length === 0 ? (
               <p className="world-selector__empty">No matching worlds found.</p>
             ) : (

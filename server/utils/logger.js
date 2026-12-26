@@ -1,15 +1,22 @@
 const crypto = require('crypto');
 
 const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const MAX_LOG_PATH_LENGTH = 200;
 
 function writeLog(level, msg, meta = {}) {
+    const ts = new Date().toISOString();
     const entry = {
-        ts: new Date().toISOString(),
+        ts,
         level,
         msg,
         ...meta
     };
-    const line = JSON.stringify(entry);
+    let line;
+    try {
+        line = JSON.stringify(entry);
+    } catch {
+        line = JSON.stringify({ ts, level, msg: String(msg), serializationError: true });
+    }
     if (level === 'error') console.error(line);
     else if (level === 'warn') console.warn(line);
     else console.log(line);
@@ -36,10 +43,12 @@ function requestLogger(req, res, next) {
         if (req.path === '/health' && res.statusCode < 400) return;
         const latencyMs = Number(process.hrtime.bigint() - start) / 1e6;
         const level = res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info';
+        const rawPath = String(req.path || '');
+        const safePath = rawPath.length > MAX_LOG_PATH_LENGTH ? `${rawPath.slice(0, MAX_LOG_PATH_LENGTH)}…` : rawPath;
         writeLog(level, 'http_request', {
             requestId,
             method: req.method,
-            path: req.path,
+            path: safePath,
             status: res.statusCode,
             latencyMs: Math.round(latencyMs * 10) / 10
         });

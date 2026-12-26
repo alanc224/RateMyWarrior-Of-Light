@@ -30,12 +30,12 @@ const RatingScale = ({ value, onChange }: RatingScaleProps) => {
   const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, rating: number) => {
     switch (event.key) {
       case 'ArrowRight':
-      case 'ArrowUp':
+      case 'ArrowDown':
         event.preventDefault();
         moveTo(rating >= 5 ? 1 : rating + 1);
         break;
       case 'ArrowLeft':
-      case 'ArrowDown':
+      case 'ArrowUp':
         event.preventDefault();
         moveTo(rating <= 1 ? 5 : rating - 1);
         break;
@@ -48,7 +48,8 @@ const RatingScale = ({ value, onChange }: RatingScaleProps) => {
         moveTo(5);
         break;
       case ' ':
-        // Space checks the focused radio but never unchecks it
+      case 'Enter':
+        // Space/Enter checks the focused radio without toggling it off
         event.preventDefault();
         if (selected !== rating) onChange?.(rating);
         break;

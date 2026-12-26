@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -47,9 +48,10 @@ func NewWithApi(api *ffxivapi.FFXIVAPI) *Api {
 	h := &Api{xivapi: api, requestTimeout: defaultRequestTimeout}
 
 	mux := http.NewServeMux()
-	// Unauthenticated health check, used for keep-alive pings and status checks.
-	// GET patterns also match HEAD requests.
+	// Unauthenticated liveness probe (always 200 OK; GET patterns also match HEAD).
 	mux.HandleFunc("GET /{$}", h.health)
+	// Authenticated throttle readiness check (200 OK, or 503 + Retry-After during cooldown).
+	mux.HandleFunc("GET /status", h.status)
 	mux.HandleFunc("GET /character/search", h.search)
 	mux.HandleFunc("GET /character/{id}", h.character)
 
@@ -73,7 +75,8 @@ func (h *Api) SetAPIKey(key string) {
 	h.apiKeyDigest = &digest
 }
 
-// SetCooldownReporter makes the health check report an upstream rate-limit cooldown.
+// SetCooldownReporter makes /status report an upstream rate-limit cooldown and attaches
+// Retry-After headers to 429 responses while a cooldown is active.
 func (h *Api) SetCooldownReporter(c CooldownReporter) {
 	h.cooldown = c
 }
@@ -123,7 +126,8 @@ func (h *Api) authorized(r *http.Request) bool {
 }
 
 // middleware enforces the API key and logs every request with its status and latency.
-// Unauthenticated requests are only logged at debug level.
+// Successful liveness probes on / are logged at debug level to avoid flooding production logs,
+// while 401 API-key failures are logged at warn level (without ever logging the supplied key).
 func (h *Api) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -141,21 +145,30 @@ func (h *Api) middleware(next http.Handler) http.Handler {
 			status = http.StatusOK
 		}
 		latency := time.Since(start).Round(time.Millisecond).String()
-		if authed {
-			slog.Info("http request",
+		if !authed {
+			slog.Warn("unauthenticated request",
 				"method", r.Method,
 				"path", r.URL.Path,
 				"status", status,
 				"latency", latency,
 			)
-		} else {
-			slog.Debug("unauthenticated request",
-				"method", r.Method,
-				"path", r.URL.Path,
-				"status", status,
-				"latency", latency,
-			)
+			return
 		}
+		if r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) && status == http.StatusOK {
+			slog.Debug("http request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", status,
+				"latency", latency,
+			)
+			return
+		}
+		slog.Info("http request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", status,
+			"latency", latency,
+		)
 	})
 }
 
@@ -167,24 +180,70 @@ func retryAfterSeconds(d time.Duration) string {
 	return strconv.Itoa(secs)
 }
 
+func (h *Api) cooldownRemaining() time.Duration {
+	if h.cooldown == nil {
+		return 0
+	}
+	if remaining := time.Until(h.cooldown.CoolingDownUntil()); remaining > 0 {
+		return remaining
+	}
+	return 0
+}
+
+// health is the public container liveness probe. It always returns 200 OK so an upstream
+// Lodestone cooldown never triggers platform restarts that would wipe the in-memory cache.
 func (h *Api) health(rw http.ResponseWriter, r *http.Request) {
 	rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	if h.cooldown != nil {
-		if remaining := time.Until(h.cooldown.CoolingDownUntil()); remaining > 0 {
-			rw.Header().Set("Retry-After", retryAfterSeconds(remaining))
-			rw.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = rw.Write([]byte("RATE LIMITED"))
-			return
-		}
+	rw.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
 	}
 	_, _ = rw.Write([]byte("OK"))
 }
 
+// status is the authenticated throttle readiness endpoint used by the Express backend.
+func (h *Api) status(rw http.ResponseWriter, r *http.Request) {
+	rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if remaining := h.cooldownRemaining(); remaining > 0 {
+		rw.Header().Set("Retry-After", retryAfterSeconds(remaining))
+		rw.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method != http.MethodHead {
+			_, _ = rw.Write([]byte("RATE LIMITED"))
+		}
+		return
+	}
+	rw.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = rw.Write([]byte("OK"))
+	}
+}
+
+// redactError strips raw query strings from embedded *url.Error URLs before logging.
+func redactError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	var uerr *url.Error
+	if errors.As(err, &uerr) && strings.Contains(uerr.URL, "?") {
+		redactedURL := uerr.URL
+		if parsed, parseErr := url.Parse(uerr.URL); parseErr == nil {
+			parsed.RawQuery = ""
+			parsed.Fragment = ""
+			redactedURL = parsed.String()
+		} else if before, _, found := strings.Cut(uerr.URL, "?"); found {
+			redactedURL = before
+		}
+		msg = strings.ReplaceAll(msg, uerr.URL, redactedURL)
+	}
+	return msg
+}
+
 // upstreamError logs genuine upstream failures and returns an appropriate status code to the caller.
-func upstreamError(rw http.ResponseWriter, r *http.Request, err error) {
+func (h *Api) upstreamError(rw http.ResponseWriter, r *http.Request, err error) {
 	if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
 		// The client went away (or the server is shutting down); don't report a misleading 200
-		slog.Debug("request cancelled", "method", r.Method, "path", r.URL.Path, "error", err)
+		slog.Debug("request cancelled", "method", r.Method, "path", r.URL.Path, "error", redactError(err))
 		if sw, ok := rw.(*statusWriter); !ok || !sw.written() {
 			rw.WriteHeader(http.StatusServiceUnavailable)
 		}
@@ -197,10 +256,13 @@ func upstreamError(rw http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, ffxivapi.ErrInvalidQuery):
 		http.Error(rw, err.Error(), http.StatusBadRequest)
 	case errors.As(err, &herr) && herr == http.StatusTooManyRequests:
-		slog.Warn("lodestone rate limited", "error", err)
+		slog.Warn("lodestone rate limited", "method", r.Method, "path", r.URL.Path, "status", int(herr), "error", redactError(err))
+		if remaining := h.cooldownRemaining(); remaining > 0 {
+			rw.Header().Set("Retry-After", retryAfterSeconds(remaining))
+		}
 		http.Error(rw, "lodestone rate limit reached", http.StatusTooManyRequests)
 	case errors.Is(err, lodestone.ErrThrottleSaturated):
-		slog.Warn("lodestone throttle saturated", "error", err)
+		slog.Warn("lodestone throttle saturated", "method", r.Method, "path", r.URL.Path, "error", redactError(err))
 		retryAfter := defaultRetryAfter
 		if errors.As(err, &serr) && serr.RetryAfter > 0 {
 			retryAfter = serr.RetryAfter
@@ -208,16 +270,20 @@ func upstreamError(rw http.ResponseWriter, r *http.Request, err error) {
 		rw.Header().Set("Retry-After", retryAfterSeconds(retryAfter))
 		http.Error(rw, "lodestone request queue saturated", http.StatusServiceUnavailable)
 	case errors.Is(err, context.DeadlineExceeded):
-		slog.Error("lodestone request timeout", "error", err)
+		slog.Error("lodestone request timeout", "method", r.Method, "path", r.URL.Path, "error", redactError(err))
 		http.Error(rw, "upstream lodestone timeout", http.StatusGatewayTimeout)
 	default:
-		slog.Error("lodestone request failed", "error", err)
+		slog.Error("lodestone request failed", "method", r.Method, "path", r.URL.Path, "error", redactError(err))
 		http.Error(rw, "upstream lodestone error", http.StatusBadGateway)
 	}
 }
 
-func writeJSON(rw http.ResponseWriter, v any) {
+func writeJSON(rw http.ResponseWriter, r *http.Request, v any) {
 	rw.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodHead {
+		rw.WriteHeader(http.StatusOK)
+		return
+	}
 	if err := json.NewEncoder(rw).Encode(v); err != nil {
 		slog.Error("encoding response failed", "error", err)
 	}
@@ -240,7 +306,30 @@ func parseCharacterID(raw string) (int, bool) {
 	return id, true
 }
 
+// parseSearchPage accepts 1..MaxSearchPages as plain ASCII digits (no sign, whitespace, or leading zero).
+func parseSearchPage(raw string) (int, bool) {
+	if raw == "" || raw[0] == '0' {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	page, err := strconv.Atoi(raw)
+	if err != nil || page < 1 || page > ffxivapi.MaxSearchPages {
+		return 0, false
+	}
+	return page, true
+}
+
 func (h *Api) search(rw http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		rw.Header().Set("Allow", http.MethodGet)
+		rw.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
 	q := r.URL.Query()
 	name := strings.TrimSpace(q.Get("name"))
 	rawWorld := strings.TrimSpace(q.Get("world"))
@@ -255,9 +344,9 @@ func (h *Api) search(rw http.ResponseWriter, r *http.Request) {
 	}
 
 	page := 1
-	if rawPage := strings.TrimSpace(q.Get("page")); rawPage != "" {
-		parsed, err := strconv.Atoi(rawPage)
-		if err != nil || parsed < 1 || parsed > ffxivapi.MaxSearchPages {
+	if rawPage := q.Get("page"); rawPage != "" {
+		parsed, ok := parseSearchPage(rawPage)
+		if !ok {
 			rw.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -269,14 +358,20 @@ func (h *Api) search(rw http.ResponseWriter, r *http.Request) {
 
 	pageResult, err := h.xivapi.SearchPageContext(ctx, name, world, page)
 	if err != nil {
-		upstreamError(rw, r, err)
+		h.upstreamError(rw, r, err)
 		return
 	}
 
-	writeJSON(rw, pageResult)
+	writeJSON(rw, r, pageResult)
 }
 
 func (h *Api) character(rw http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		rw.Header().Set("Allow", http.MethodGet)
+		rw.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
 	id, ok := parseCharacterID(r.PathValue("id"))
 	if !ok {
 		rw.WriteHeader(http.StatusBadRequest)
@@ -301,9 +396,9 @@ func (h *Api) character(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		upstreamError(rw, r, err)
+		h.upstreamError(rw, r, err)
 		return
 	}
 
-	writeJSON(rw, character)
+	writeJSON(rw, r, character)
 }

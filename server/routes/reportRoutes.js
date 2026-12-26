@@ -1,9 +1,14 @@
 const express = require('express');
 const router = express.Router();
-const { clerkClient } = require('@clerk/express');
 const Report = require('../models/report');
 const ReviewModel = require('../models/reviews');
-const { requireSignedIn, markUserBanned, persistBanStatus } = require('../middleware/auth');
+const {
+    requireSignedIn,
+    markUserBanned,
+    persistBanStatus,
+    getClerkUserCoalesced,
+    isClerkNotFound
+} = require('../middleware/auth');
 const { reportLimiter } = require('../middleware/rateLimits');
 const { isValidObjectId, REPORT_REASONS } = require('../utils/validation');
 const { isReviewOwner } = require('../utils/hashing');
@@ -36,7 +41,16 @@ router.post('/', reportLimiter, requireSignedIn, async (req, res) => {
         return res.status(409).json({ error: 'You have already reported this review.' });
     }
 
-    const reporterUser = await clerkClient.users.getUser(req.userId);
+    let reporterUser;
+    try {
+        reporterUser = await getClerkUserCoalesced(req.userId);
+    } catch (error) {
+        if (isClerkNotFound(error)) {
+            markUserBanned(req.userId);
+            return res.status(401).json({ error: 'Your account is no longer active.' });
+        }
+        throw error;
+    }
     if (reporterUser.banned) {
         markUserBanned(req.userId);
         await persistBanStatus(req.userId, true);

@@ -13,118 +13,38 @@ const MAX_BULK_IDS = 1000;
 const CHARACTER_ID_RE = /^[1-9]\d{0,11}$/;
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 const CLERK_USER_ID_RE = /^user_[A-Za-z0-9]+$/;
-// FFXIV character names across all regions (NA, EU, JP, OC) use ASCII letters, apostrophes, and hyphens.
-const SEARCH_NAME_WORD_RE = /^[A-Za-z'-]{1,15}$/;
+// FFXIV character names across all regions (NA, EU, JP, OC) use ASCII letters, apostrophes, and hyphens,
+// with at least one ASCII letter per word (rejects pure punctuation like "---").
+const SEARCH_NAME_WORD_RE = /^(?=.*[A-Za-z])[A-Za-z'-]{1,15}$/;
 
-// Canonical FFXIV worlds & data centers across NA, EU, JP, and Oceania
-const VALID_WORLDS = [
-    // North America — Aether, Primal, Crystal, Dynamis
-    'Adamantoise',
-    'Cactuar',
-    'Faerie',
-    'Gilgamesh',
-    'Jenova',
-    'Midgardsormr',
-    'Sargatanas',
-    'Siren',
-    'Behemoth',
-    'Excalibur',
-    'Exodus',
-    'Famfrit',
-    'Hyperion',
-    'Lamia',
-    'Leviathan',
-    'Ultros',
-    'Balmung',
-    'Brynhildr',
-    'Coeurl',
-    'Diabolos',
-    'Goblin',
-    'Malboro',
-    'Mateus',
-    'Zalera',
-    'Cuchulainn',
-    'Golem',
-    'Halicarnassus',
-    'Kraken',
-    'Maduin',
-    'Marilith',
-    'Rafflesia',
-    'Seraph',
-    // Europe — Chaos, Light
-    'Cerberus',
-    'Louisoix',
-    'Moogle',
-    'Omega',
-    'Phantom',
-    'Ragnarok',
-    'Sagittarius',
-    'Spriggan',
-    'Alpha',
-    'Lich',
-    'Odin',
-    'Phoenix',
-    'Raiden',
-    'Shiva',
-    'Twintania',
-    'Zodiark',
-    // Japan — Elemental, Gaia, Mana, Meteor
-    'Aegis',
-    'Atomos',
-    'Carbuncle',
-    'Garuda',
-    'Gungnir',
-    'Kujata',
-    'Tonberry',
-    'Typhon',
-    'Alexander',
-    'Bahamut',
-    'Durandal',
-    'Fenrir',
-    'Ifrit',
-    'Ridill',
-    'Tiamat',
-    'Ultima',
-    'Anima',
-    'Asura',
-    'Chocobo',
-    'Hades',
-    'Ixion',
-    'Masamune',
-    'Pandaemonium',
-    'Titan',
-    'Belias',
-    'Mandragora',
-    'Ramuh',
-    'Shinryu',
-    'Unicorn',
-    'Valefor',
-    'Yojimbo',
-    'Zeromus',
-    // Oceania — Materia
-    'Bismarck',
-    'Ravana',
-    'Sephirot',
-    'Sophia',
-    'Zurvan'
-];
+// Canonical FFXIV worlds grouped by Data Center across NA, EU, JP, and Oceania
+const WORLDS_BY_DATA_CENTER = {
+    // North America
+    Aether: ['Adamantoise', 'Cactuar', 'Faerie', 'Gilgamesh', 'Jenova', 'Midgardsormr', 'Sargatanas', 'Siren'],
+    Primal: ['Behemoth', 'Excalibur', 'Exodus', 'Famfrit', 'Hyperion', 'Lamia', 'Leviathan', 'Ultros'],
+    Crystal: ['Balmung', 'Brynhildr', 'Coeurl', 'Diabolos', 'Goblin', 'Malboro', 'Mateus', 'Zalera'],
+    Dynamis: ['Cuchulainn', 'Golem', 'Halicarnassus', 'Kraken', 'Maduin', 'Marilith', 'Rafflesia', 'Seraph'],
+    // Europe
+    Chaos: ['Cerberus', 'Louisoix', 'Moogle', 'Omega', 'Phantom', 'Ragnarok', 'Sagittarius', 'Spriggan'],
+    Light: ['Alpha', 'Lich', 'Odin', 'Phoenix', 'Raiden', 'Shiva', 'Twintania', 'Zodiark'],
+    // Japan
+    Elemental: ['Aegis', 'Atomos', 'Carbuncle', 'Garuda', 'Gungnir', 'Kujata', 'Tonberry', 'Typhon'],
+    Gaia: ['Alexander', 'Bahamut', 'Durandal', 'Fenrir', 'Ifrit', 'Ridill', 'Tiamat', 'Ultima'],
+    Mana: ['Anima', 'Asura', 'Chocobo', 'Hades', 'Ixion', 'Masamune', 'Pandaemonium', 'Titan'],
+    Meteor: ['Belias', 'Mandragora', 'Ramuh', 'Shinryu', 'Unicorn', 'Valefor', 'Yojimbo', 'Zeromus'],
+    // Oceania
+    Materia: ['Bismarck', 'Ravana', 'Sephirot', 'Sophia', 'Zurvan']
+};
 
-const VALID_DATA_CENTERS = [
-    'Aether',
-    'Primal',
-    'Crystal',
-    'Dynamis',
-    'Chaos',
-    'Light',
-    'Elemental',
-    'Gaia',
-    'Mana',
-    'Meteor',
-    'Materia'
-];
+const VALID_DATA_CENTERS = Object.keys(WORLDS_BY_DATA_CENTER);
+const VALID_WORLDS = Object.values(WORLDS_BY_DATA_CENTER).flat();
 
 const WORLD_LOOKUP = new Map(VALID_WORLDS.map((w) => [w.toLowerCase(), w]));
 const DC_LOOKUP = new Map(VALID_DATA_CENTERS.map((dc) => [dc.toLowerCase(), dc]));
+// Lowercase data center name -> array of lowercase world names (for indexed Mongo queries)
+const DATA_CENTER_WORLDS = new Map(
+    Object.entries(WORLDS_BY_DATA_CENTER).map(([dc, worlds]) => [dc.toLowerCase(), worlds.map((w) => w.toLowerCase())])
+);
 
 // Returns canonical world name (or `_dc_<DataCenter>`), '' when omitted, or null when invalid
 function normalizeValidWorld(raw) {
@@ -199,6 +119,7 @@ module.exports = {
     MAX_BULK_IDS,
     VALID_WORLDS,
     VALID_DATA_CENTERS,
+    DATA_CENTER_WORLDS,
     normalizeValidWorld,
     isValidSearchName,
     isValidCharacterId,

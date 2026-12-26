@@ -3,7 +3,13 @@ const Character = require('../models/players');
 const Review = require('../models/reviews');
 const { requireSignedIn } = require('../middleware/auth');
 const { syncLimiter, suggestLimiter, bulkRatingsLimiter, characterLookupLimiter } = require('../middleware/rateLimits');
-const { isValidCharacterId, normalizeValidWorld, MAX_BULK_IDS } = require('../utils/validation');
+const {
+    DATA_CENTER_WORLDS,
+    isValidCharacterId,
+    isValidSearchName,
+    normalizeValidWorld,
+    MAX_BULK_IDS
+} = require('../utils/validation');
 const { ensureCharacter } = require('../services/characters');
 
 const router = express.Router();
@@ -31,8 +37,16 @@ function buildIndexedSuggestionQuery(rawQuery, rawWorld) {
             ? { firstLower: new RegExp(`^${escapeRegex(parts[0])}`) }
             : { firstLower: parts[0], lastLower: new RegExp(`^${escapeRegex(parts[1])}`) };
 
-    if (rawWorld && !rawWorld.toLowerCase().startsWith('_dc_')) {
-        filter.serverLower = rawWorld.trim().toLowerCase();
+    if (rawWorld) {
+        const lowerWorld = rawWorld.trim().toLowerCase();
+        if (lowerWorld.startsWith('_dc_')) {
+            const dcWorlds = DATA_CENTER_WORLDS.get(lowerWorld.slice(4));
+            if (dcWorlds && dcWorlds.length > 0) {
+                filter.serverLower = { $in: dcWorlds };
+            }
+        } else {
+            filter.serverLower = lowerWorld;
+        }
     }
     return { filter, parts };
 }
@@ -54,7 +68,19 @@ function buildSuggestionQuery(rawQuery, rawWorld) {
 
     const filter = { name: nameRegex };
     if (rawWorld) {
-        filter.server = new RegExp(`^${escapeRegex(rawWorld)}(?:\\s|$)`, 'i');
+        const lowerWorld = rawWorld.trim().toLowerCase();
+        if (lowerWorld.startsWith('_dc_')) {
+            const dcName = lowerWorld.slice(4);
+            const dcWorlds = DATA_CENTER_WORLDS.get(dcName);
+            if (dcWorlds && dcWorlds.length > 0) {
+                filter.server = new RegExp(
+                    `^(?:${dcWorlds.map(escapeRegex).join('|')})(?:\\s|$)|\\(${escapeRegex(dcName)}\\)$`,
+                    'i'
+                );
+            }
+        } else {
+            filter.server = new RegExp(`^${escapeRegex(rawWorld)}(?:\\s|$)`, 'i');
+        }
     }
     return { filter, parts: parts.map((p) => p.toLowerCase()) };
 }
@@ -103,7 +129,7 @@ function sortSuggestions(candidates, queryParts, ratingsById = new Map()) {
 
 async function aggregateRatingsByIds(characterIds) {
     if (!characterIds.length) return [];
-    return Review.aggregate([
+    const rows = await Review.aggregate([
         { $match: { character_id: { $in: characterIds } } },
         {
             $group: {
@@ -116,11 +142,17 @@ async function aggregateRatingsByIds(characterIds) {
             $project: {
                 _id: 0,
                 characterId: '$_id',
-                rating: { $round: ['$rating', 1] },
+                rating: 1,
                 reviewCount: 1
             }
         }
     ]);
+    // Round in JS with Math.round to match getCharacterReviewStats (avoiding Mongo $round half-to-even mismatch)
+    return rows.map((row) => ({
+        characterId: row.characterId,
+        rating: Math.round((row.rating || 0) * 10) / 10,
+        reviewCount: row.reviewCount
+    }));
 }
 
 // Fast DB-only autocomplete suggestions from already-stored characters (zero Lodestone scraper calls)
@@ -128,28 +160,35 @@ router.get('/suggest', suggestLimiter, async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const world = typeof req.query.world === 'string' ? req.query.world.trim() : '';
 
-    if (q.length < 2 || q.length > MAX_SUGGEST_QUERY_LENGTH || world.length > MAX_WORLD_LENGTH) {
+    if (
+        q.length < 2 ||
+        q.length > MAX_SUGGEST_QUERY_LENGTH ||
+        world.length > MAX_WORLD_LENGTH ||
+        !isValidSearchName(q)
+    ) {
         return res.json([]);
     }
     const cleanWorld = normalizeValidWorld(world);
     if (cleanWorld === null) return res.json([]);
 
     const indexed = buildIndexedSuggestionQuery(q, cleanWorld);
-    const fallback = buildSuggestionQuery(q, cleanWorld);
-    if (!indexed || !fallback) return res.json([]);
+    if (!indexed) return res.json([]);
 
     let candidates = await Character.find(indexed.filter, '_id name server portrait')
         .sort({ firstLower: 1, lastLower: 1 })
         .limit(SUGGEST_CANDIDATE_LIMIT)
         .lean();
 
-    // Fall back to legacy regex scan only when the indexed query found nothing
-    // (covers unbackfilled legacy docs or substring matches before `npm run migrate:character-index`)
-    if (candidates.length === 0) {
-        candidates = await Character.find(fallback.filter, '_id name server portrait')
-            .sort({ name: 1 })
-            .limit(SUGGEST_CANDIDATE_LIMIT)
-            .lean();
+    // Unindexed legacy regex fallback is disabled by default now that characters are backfilled;
+    // opt in explicitly with ENABLE_LEGACY_SUGGEST_FALLBACK=true only during pre-backfill transitions.
+    if (candidates.length === 0 && process.env.ENABLE_LEGACY_SUGGEST_FALLBACK === 'true') {
+        const fallback = buildSuggestionQuery(q, cleanWorld);
+        if (fallback) {
+            candidates = await Character.find(fallback.filter, '_id name server portrait')
+                .sort({ name: 1 })
+                .limit(SUGGEST_CANDIDATE_LIMIT)
+                .lean();
+        }
     }
 
     if (candidates.length === 0) return res.json([]);

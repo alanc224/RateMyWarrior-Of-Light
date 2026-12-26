@@ -7,6 +7,7 @@ const BlockedEmail = require('../models/blockedEmail');
 const { removeAllActivityForUser, noteUsername, forgetUsername } = require('../services/reviews');
 const { usernameFor } = require('../services/clerk');
 const { emailLookupCandidates } = require('../utils/email');
+const { logger } = require('../utils/logger');
 const {
     markUserBanned,
     markUserUnbanned,
@@ -53,8 +54,8 @@ router.post('/', express.raw({ type: 'application/json', limit: '64kb' }), async
         switch (evt.type) {
             case 'user.created':
                 if (await hasBlockedEmail(data)) {
-                    // Terminated accounts may not re-register; treat already-deleted 404 as idempotent
-                    markUserBanned(data.id);
+                    // Terminated accounts may not re-register; mark deleted so out-of-order user.updated cannot resurrect
+                    markUserDeleted(data.id);
                     try {
                         await clerkClient.users.deleteUser(data.id);
                     } catch (err) {
@@ -118,7 +119,7 @@ router.post('/', express.raw({ type: 'application/json', limit: '64kb' }), async
                 break;
         }
     } catch (error) {
-        console.error(`Webhook ${evt.type} handling failed:`, error.message);
+        logger.error('clerk_webhook_failed', { eventType: evt.type, error: error.message });
         // A 500 makes svix retry the event later
         return res.status(500).json({ error: 'Webhook processing failed.' });
     }

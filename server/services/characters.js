@@ -3,6 +3,7 @@ const Character = require('../models/players');
 const Review = require('../models/reviews');
 const { fetchProxyJson } = require('./proxy');
 const { isValidCharacterId } = require('../utils/validation');
+const { logger } = require('../utils/logger');
 
 const CHARACTER_REFRESH_MS = 24 * 60 * 60 * 1000;
 const UNREVIEWED_CHARACTER_MAX_AGE_MS = 60 * 24 * 60 * 60 * 1000; // 60 days
@@ -18,6 +19,8 @@ const MAX_COOLDOWN_ENTRIES = 5000;
 const ALLOWED_IMAGE_HOST_SUFFIX = '.finalfantasyxiv.com';
 const inFlightLookups = new Map();
 const refreshCooldowns = new Map(); // id -> { until, error }
+// Persists across scheduled prune runs so >10k stale reviewed characters never starve unreviewed ones
+let pruneCursor = null;
 
 class CharacterLookupError extends Error {
     constructor(message, status) {
@@ -95,7 +98,7 @@ async function refreshCharacter(id, existing) {
         if (error.status === 404) {
             lookupError = new CharacterLookupError('Character not found on the Lodestone.', 404);
         } else {
-            console.error(`Character lookup failed for ${id}:`, error.message);
+            logger.error('character_lookup_failed', { characterId: id, error: error.message });
             lookupError = new CharacterLookupError(
                 'Could not verify this character right now. Please try again later.',
                 502
@@ -184,32 +187,46 @@ async function upsertSearchCharacters(results) {
         await Character.bulkWrite(ops, { ordered: false });
         return ops.length;
     } catch (error) {
-        console.error('Failed to bulk upsert searched characters:', error.message);
+        logger.error('bulk_upsert_characters_failed', { error: error.message });
         return 0;
     }
 }
 
 /**
- * Paginates across stale cached characters older than maxAgeMs and deletes only those
- * with zero reviews, re-checking `updatedAt < cutoff` on delete to avoid racing with refreshes.
+ * Paginates across stale cached characters older than maxAgeMs in `{ updatedAt: 1, _id: 1 }` order
+ * and deletes only those with zero reviews, re-checking `updatedAt < cutoff` on delete to avoid
+ * racing with refreshes. Persists its cursor across scheduled runs so reviewed stale characters
+ * never starve unreviewed ones later in the collection.
  */
 async function pruneUnreviewedCharacters(maxAgeMs = UNREVIEWED_CHARACTER_MAX_AGE_MS) {
     if (mongoose.connection.readyState !== 1) return 0;
 
     const cutoff = new Date(Date.now() - maxAgeMs);
     let totalDeleted = 0;
-    let lastId = null;
 
     for (let batch = 0; batch < PRUNE_MAX_BATCHES_PER_RUN; batch++) {
-        const filter = { updatedAt: { $lt: cutoff } };
-        if (lastId !== null) {
-            filter._id = { $gt: lastId };
+        const filter = pruneCursor
+            ? {
+                  updatedAt: { $gte: pruneCursor.updatedAt, $lt: cutoff },
+                  $or: [
+                      { updatedAt: { $gt: pruneCursor.updatedAt } },
+                      { updatedAt: pruneCursor.updatedAt, _id: { $gt: pruneCursor.id } }
+                  ]
+              }
+            : { updatedAt: { $lt: cutoff } };
+
+        const staleDocs = await Character.find(filter, '_id updatedAt')
+            .sort({ updatedAt: 1, _id: 1 })
+            .limit(PRUNE_BATCH_SIZE)
+            .lean();
+        if (staleDocs.length === 0) {
+            pruneCursor = null;
+            break;
         }
 
-        const staleDocs = await Character.find(filter, '_id').sort({ _id: 1 }).limit(PRUNE_BATCH_SIZE).lean();
-        if (staleDocs.length === 0) break;
+        const lastDoc = staleDocs[staleDocs.length - 1];
+        pruneCursor = lastDoc.updatedAt ? { updatedAt: new Date(lastDoc.updatedAt), id: lastDoc._id } : null;
 
-        lastId = staleDocs[staleDocs.length - 1]._id;
         const staleIds = staleDocs.map((doc) => doc._id);
         const reviewedIds = new Set(await Review.distinct('character_id', { character_id: { $in: staleIds } }));
         const unreviewedIds = staleIds.filter((id) => !reviewedIds.has(id));
@@ -221,7 +238,10 @@ async function pruneUnreviewedCharacters(maxAgeMs = UNREVIEWED_CHARACTER_MAX_AGE
             totalDeleted += result.deletedCount || 0;
         }
 
-        if (staleDocs.length < PRUNE_BATCH_SIZE) break;
+        if (staleDocs.length < PRUNE_BATCH_SIZE) {
+            pruneCursor = null;
+            break;
+        }
     }
 
     return totalDeleted;
@@ -230,7 +250,7 @@ async function pruneUnreviewedCharacters(maxAgeMs = UNREVIEWED_CHARACTER_MAX_AGE
 function startCharacterPruner() {
     const run = () => {
         pruneUnreviewedCharacters().catch((err) => {
-            console.error('Failed to prune unreviewed characters:', err.message);
+            logger.error('prune_unreviewed_characters_failed', { error: err.message });
         });
     };
     const initialTimer = setTimeout(run, PRUNE_INITIAL_DELAY_MS);
@@ -252,5 +272,8 @@ module.exports = {
     startCharacterPruner,
     sanitizeImageUrl,
     clearCharacterCooldowns: () => refreshCooldowns.clear(),
+    resetPruneCursor: () => {
+        pruneCursor = null;
+    },
     CharacterLookupError
 };

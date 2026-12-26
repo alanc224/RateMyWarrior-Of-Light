@@ -46,7 +46,7 @@ function ResultCard({ player }: ResultCardProps) {
       </div>
 
       {/* Character Name */}
-      <h3 className="result-card__name">{player.characterName}</h3>
+      <h2 className="result-card__name">{player.characterName}</h2>
 
       {/* Basic Info */}
       <div className="result-card__info">

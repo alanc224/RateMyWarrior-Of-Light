@@ -6,10 +6,20 @@ import { LruCache } from '../../utils/lruCache';
 import './CharacterSearchInput.css';
 
 const SUGGEST_DEBOUNCE_MS = 200;
+const SUGGESTION_CACHE_TTL_MS = 2 * 60 * 1000;
 const MAX_NAME_LENGTH = 40;
 
+interface CachedSuggestions {
+  results: CharacterSuggestion[];
+  expiresAt: number;
+}
+
 // Shared across inputs (header + home) so retyping a recent query doesn't refetch
-const suggestionCache = new LruCache<string, CharacterSuggestion[]>(50);
+const suggestionCache = new LruCache<string, CachedSuggestions>(50);
+
+function buildSuggestionKey(query: string, world: string): string {
+  return `${world.trim().toLowerCase()}|${query.trim().toLowerCase()}`;
+}
 
 interface CharacterSearchInputProps {
   value: string;
@@ -42,6 +52,9 @@ export default function CharacterSearchInput({
   const wrapperRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const isFocusedRef = useRef(false);
+  // Tracks which (world, query) pair the current `suggestions` state belongs to so focusing
+  // after a fast Enter cannot reopen stale prior-query suggestions
+  const suggestionsKeyRef = useRef<string | null>(null);
   // Pending debounce timer and in-flight request, cancelled on submit/select so the list can't reopen
   const debounceTimerRef = useRef<number | null>(null);
   const requestControllerRef = useRef<AbortController | null>(null);
@@ -70,18 +83,20 @@ export default function CharacterSearchInput({
   useEffect(() => {
     const trimmed = value.trim();
     if (trimmed.length < 2) {
+      suggestionsKeyRef.current = null;
       setSuggestions([]);
       setIsOpen(false);
       setActiveIndex(-1);
       return;
     }
 
-    const cacheKey = `${trimmed}|${world.trim()}`;
+    const cacheKey = buildSuggestionKey(trimmed, world);
     const cached = suggestionCache.get(cacheKey);
-    if (cached) {
-      setSuggestions(cached);
+    if (cached && cached.expiresAt > Date.now()) {
+      suggestionsKeyRef.current = cacheKey;
+      setSuggestions(cached.results);
       setActiveIndex(-1);
-      setIsOpen(cached.length > 0 && isFocusedRef.current);
+      setIsOpen(cached.results.length > 0 && isFocusedRef.current);
       return;
     }
 
@@ -92,13 +107,18 @@ export default function CharacterSearchInput({
       try {
         const results = await suggestCharacters(trimmed, world, controller.signal);
         if (!controller.signal.aborted) {
-          suggestionCache.set(cacheKey, results);
+          suggestionCache.set(cacheKey, {
+            results,
+            expiresAt: Date.now() + SUGGESTION_CACHE_TTL_MS,
+          });
+          suggestionsKeyRef.current = cacheKey;
           setSuggestions(results);
           setActiveIndex(-1);
           setIsOpen(results.length > 0 && isFocusedRef.current);
         }
       } catch (error) {
         if (!isAbortError(error) && !controller.signal.aborted) {
+          suggestionsKeyRef.current = null;
           setSuggestions([]);
           setIsOpen(false);
         }
@@ -193,7 +213,12 @@ export default function CharacterSearchInput({
         value={value}
         onFocus={() => {
           isFocusedRef.current = true;
-          if (suggestions.length > 0 && value.trim().length >= 2) {
+          const currentKey = buildSuggestionKey(value, world);
+          if (
+            suggestions.length > 0 &&
+            value.trim().length >= 2 &&
+            suggestionsKeyRef.current === currentKey
+          ) {
             setIsOpen(true);
           }
         }}
@@ -210,7 +235,13 @@ export default function CharacterSearchInput({
       />
 
       {showDropdown && (
-        <div className="char-search__dropdown" role="listbox" id={listboxId}>
+        <div
+          className="char-search__dropdown"
+          role="listbox"
+          id={listboxId}
+          tabIndex={-1}
+          onMouseDown={(e) => e.preventDefault()}
+        >
           {suggestions.map((suggestion, index) => {
             const isActive = index === activeIndex;
             const showPortrait =

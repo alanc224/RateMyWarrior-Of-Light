@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const { getAuth, clerkClient } = require('@clerk/express');
 const UserModel = require('../models/users');
+const { logger } = require('../utils/logger');
 
 // Short-lived in-memory caches so newly banned/deleted accounts lose access immediately
 // and verified active/staff accounts don't hit Clerk redundantly on back-to-back requests.
@@ -110,7 +111,7 @@ async function persistBanStatus(userId, banned) {
     try {
         await UserModel.updateOne({ clerkId: userId }, { $set: { banned } });
     } catch (error) {
-        console.error('Failed to persist ban status:', error.message);
+        logger.error('persist_ban_status_failed', { error: error.message });
     }
 }
 
@@ -131,6 +132,7 @@ const requireSignedIn = async (req, res, next) => {
         return next();
     }
 
+    const epochBefore = roleEpochs.get(userId) || 0;
     try {
         if (mongoose.connection.readyState === 1) {
             const localUser = await UserModel.findOne({ clerkId: userId }, 'banned').lean();
@@ -141,13 +143,16 @@ const requireSignedIn = async (req, res, next) => {
         }
 
         const user = await getClerkUserCoalesced(userId);
-        if (user.banned) {
+        if (user.banned || isRecentlyBanned(userId)) {
             markUserBanned(userId);
-            await persistBanStatus(userId, true);
+            if (user.banned) await persistBanStatus(userId, true);
             return res.status(403).json({ error: 'Your account has been suspended.' });
         }
 
-        setBounded(recentlyActiveUsers, userId, Date.now() + ACTIVE_CACHE_TTL_MS);
+        // Only populate active cache if no concurrent ban/delete/unban occurred mid-lookup
+        if ((roleEpochs.get(userId) || 0) === epochBefore) {
+            setBounded(recentlyActiveUsers, userId, Date.now() + ACTIVE_CACHE_TTL_MS);
+        }
         req.userId = userId;
         next();
     } catch (error) {
@@ -155,7 +160,7 @@ const requireSignedIn = async (req, res, next) => {
             markUserBanned(userId);
             return res.status(401).json({ error: 'Your account is no longer active.' });
         }
-        console.error('Account status verification failed:', error.message);
+        logger.error('account_status_verification_failed', { error: error.message });
         res.status(503).json({ error: 'Could not verify account status. Please try again.' });
     }
 };
@@ -211,7 +216,7 @@ const requireRole =
                 markUserBanned(userId);
                 return res.status(401).json({ error: 'Your account is no longer active.' });
             }
-            console.error('Role lookup failed:', error.message);
+            logger.error('role_lookup_failed', { error: error.message });
             res.status(503).json({ error: 'Could not verify permissions. Please try again.' });
         }
     };
@@ -227,5 +232,6 @@ module.exports = {
     clearAuthCaches,
     isRecentlyBanned,
     isClerkNotFound,
+    getClerkUserCoalesced,
     persistBanStatus
 };

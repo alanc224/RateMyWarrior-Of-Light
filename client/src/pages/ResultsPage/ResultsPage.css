@@ -91,6 +91,11 @@
   font-family: var(--font-body);
 }
 
+.results-page__error button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .results-page__loading {
   min-height: calc(100vh - 80px);
   background: var(--gradient-bg);

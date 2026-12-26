@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const StatsModel = require('../models/stats');
+const { logger } = require('../utils/logger');
 
 const SEARCH_CACHE_TTL_MS = 15 * 60 * 1000;
 const SEARCH_CACHE_MAX_ENTRIES = 500;
@@ -83,7 +84,7 @@ function recordSearchStat(isCacheHit) {
 }
 
 async function flushStats() {
-    if (inFlightFlush) {
+    while (inFlightFlush) {
         await inFlightFlush;
     }
     if (pendingTotalLookups === 0 && pendingCacheHits === 0) return;
@@ -105,7 +106,7 @@ async function flushStats() {
             // Restore deltas so the next flush retries
             pendingTotalLookups += totalDelta;
             pendingCacheHits += hitDelta;
-            console.error('Failed to persist stats:', err.message);
+            logger.error('persist_stats_failed', { error: err.message });
         } finally {
             inFlightFlush = null;
         }

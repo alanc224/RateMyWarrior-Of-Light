@@ -1,4 +1,4 @@
-import { memo, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import './Review.css';
 import { voteOnReview } from '../../services/api';
 import { useApiToken } from '../../hooks/useApiToken';
@@ -10,8 +10,9 @@ interface ReviewProps {
   onDelete: (reviewId: string) => void;
   onEdit: (reviewId: string) => void;
   onReport: (reviewId: string) => void;
-  // Vote tallies live in the parent's review list so refetches (e.g. after sign-in) stay in sync
-  onVoteChange: (reviewId: string, vote: ReviewVoteState) => void;
+  // Vote tallies live in the parent's review list so refetches (e.g. after sign-in) stay in sync.
+  // voteUserId scopes cache updates to the user who initiated the vote.
+  onVoteChange: (reviewId: string, vote: ReviewVoteState, voteUserId?: string | null) => void;
 }
 
 function getScoreClass(score: number): string {
@@ -35,9 +36,15 @@ const Review = ({ review, onDelete, onEdit, onReport, onVoteChange }: ReviewProp
     downvotes,
     userVote,
   } = review;
-  const { isSignedIn, requireApiToken } = useApiToken();
+  const { userId, isSignedIn, requireApiToken } = useApiToken();
   const [isVoting, setIsVoting] = useState(false);
   const [voteFeedback, setVoteFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isSignedIn) {
+      setVoteFeedback(null);
+    }
+  }, [isSignedIn]);
 
   const handleVote = async (type: VoteType) => {
     if (!isSignedIn) {
@@ -48,6 +55,7 @@ const Review = ({ review, onDelete, onEdit, onReport, onVoteChange }: ReviewProp
     if (isVoting) return;
     setVoteFeedback(null);
 
+    const voteUserId = userId ?? null;
     const previous: ReviewVoteState = { userVote, upvotes, downvotes };
     const newVote: VoteType | null = userVote === type ? null : type;
 
@@ -58,18 +66,18 @@ const Review = ({ review, onDelete, onEdit, onReport, onVoteChange }: ReviewProp
     if (userVote === 'down') nextDown--;
     if (newVote === 'up') nextUp++;
     if (newVote === 'down') nextDown++;
-    onVoteChange(reviewId, { userVote: newVote, upvotes: nextUp, downvotes: nextDown });
+    onVoteChange(reviewId, { userVote: newVote, upvotes: nextUp, downvotes: nextDown }, voteUserId);
     setIsVoting(true);
 
     try {
       const token = await requireApiToken();
       const data = await voteOnReview(reviewId, newVote, token);
       if (data) {
-        onVoteChange(reviewId, data);
+        onVoteChange(reviewId, data, voteUserId);
       }
     } catch (error) {
       logger.error('Voting error:', error);
-      onVoteChange(reviewId, previous);
+      onVoteChange(reviewId, previous, voteUserId);
       setVoteFeedback(error instanceof Error ? error.message : 'Failed to record your vote.');
     } finally {
       setIsVoting(false);

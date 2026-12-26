@@ -55,8 +55,21 @@ export default function Modal({
 
     return () => {
       document.body.style.overflow = prevOverflow;
-      if (previouslyFocused && document.contains(previouslyFocused)) {
+      if (
+        previouslyFocused &&
+        previouslyFocused !== document.body &&
+        document.contains(previouslyFocused)
+      ) {
         previouslyFocused.focus();
+      } else {
+        const fallback =
+          document.querySelector<HTMLElement>('h1') ?? document.querySelector<HTMLElement>('main');
+        if (fallback) {
+          if (!fallback.hasAttribute('tabindex')) {
+            fallback.setAttribute('tabindex', '-1');
+          }
+          fallback.focus();
+        }
       }
     };
   }, []);

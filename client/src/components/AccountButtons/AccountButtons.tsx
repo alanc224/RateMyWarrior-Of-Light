@@ -2,6 +2,12 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth, useClerk } from '@clerk/clerk-react';
 import { logger } from '../../utils/logger';
+import { loadDashboardLayout, loadUserProfilePage, prefetchRoute } from '../../routes/lazyPages';
+
+const prefetchProfileRoute = () => {
+  prefetchRoute(loadDashboardLayout);
+  prefetchRoute(loadUserProfilePage);
+};
 
 interface AccountButtonsProps {
   variant: 'header' | 'home';
@@ -23,6 +29,7 @@ export default function AccountButtons({ variant }: AccountButtonsProps) {
       await signOut({ redirectUrl: '/' });
     } catch (error) {
       logger.error('Sign out failed:', error);
+    } finally {
       setSigningOut(false);
     }
   };
@@ -46,7 +53,12 @@ export default function AccountButtons({ variant }: AccountButtonsProps) {
   if (isSignedIn) {
     return (
       <>
-        <Link to="/profile" className={`${primaryClass} account-btn-enter`}>
+        <Link
+          to="/profile"
+          className={`${primaryClass} account-btn-enter`}
+          onMouseEnter={prefetchProfileRoute}
+          onFocus={prefetchProfileRoute}
+        >
           My Profile
         </Link>
         <button

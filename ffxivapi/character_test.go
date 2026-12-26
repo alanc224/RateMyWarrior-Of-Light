@@ -227,6 +227,22 @@ func TestLodestone_RejectsOversizeDocument(t *testing.T) {
 	}
 }
 
+func TestLodestone_OversizeDocumentBehindCacheRoundTripper(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(rw, io.LimitReader(endlessReader{}, lodestone.MaxDocumentSize+1))
+	}))
+	defer srv.Close()
+
+	cache := &lodestone.CacheRoundTripper{MaxAge: time.Minute, RoundTripper: srv.Client().Transport}
+	api := &FFXIVAPI{Lodestone: &lodestone.HTTPClient{
+		Server:     srv.URL,
+		HTTPClient: &http.Client{Transport: cache},
+	}}
+	if _, err := api.Character(1); !errors.Is(err, ErrDocumentTooLarge) {
+		t.Fatalf("expected ErrDocumentTooLarge behind CacheRoundTripper, got %v", err)
+	}
+}
+
 // End-to-end through the real HTTP client and cache: an unparseable 200 page must not stick in the cache.
 func TestCharacter_BadPageIsNotServedFromCache(t *testing.T) {
 	var hits int32

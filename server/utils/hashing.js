@@ -9,7 +9,8 @@ const isLegacyHashEnabled = () =>
         .toLowerCase() !== 'false';
 
 // SALT is read lazily so dotenv has always been loaded before the first hash is computed.
-// During a key rotation, set SALT_V1=<old> and SALT=<new> (or SALT_V2=<new>).
+// For v2 -> v2 key rotation, move the old key to SALT_V2_PREV and put the new key in SALT (or SALT_V2).
+// For legacy v1 SHA-256 compatibility, set SALT_V1=<old_v1_salt> while ALLOW_LEGACY_HASHES !== 'false'.
 const getSaltV2 = () => {
     const salt = process.env.SALT_V2 || process.env.SALT;
     if (!salt) {
@@ -18,18 +19,33 @@ const getSaltV2 = () => {
     return salt;
 };
 
+const getSaltV2Prev = () => {
+    const prev = process.env.SALT_V2_PREV;
+    if (!prev) return null;
+    try {
+        if (prev === getSaltV2()) return null;
+    } catch {
+        // Primary salt missing; getSaltV2() will throw when computing current hashes
+    }
+    return prev;
+};
+
+const hasPrevSaltV2 = () => Boolean(getSaltV2Prev());
+
 const getSaltV1 = () => process.env.SALT_V1 || process.env.SALT || null;
 
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 
 // Domain-separated HMAC-SHA256 with a self-describing version prefix (`v2:`)
-const hmacV2 = (context, ...parts) => {
+const hmacV2WithSalt = (salt, context, ...parts) => {
     const mac = crypto
-        .createHmac('sha256', getSaltV2())
+        .createHmac('sha256', salt)
         .update([context, ...parts.map(String)].join('\0'))
         .digest('hex');
     return `v2:${mac}`;
 };
+
+const hmacV2 = (context, ...parts) => hmacV2WithSalt(getSaltV2(), context, ...parts);
 
 const safeHashEqual = (a, b) => {
     if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -49,6 +65,23 @@ const characterUserHash = (userId, characterId) => hmacV2('v2:character', userId
 
 // Identifies one user's vote on one review, so stored votes can't be linked to an account or to each other
 const voteHash = (userId, reviewId) => hmacV2('v2:vote', userId, String(reviewId));
+
+// --- Previous v2 (HMAC-SHA256 with SALT_V2_PREV) for zero-downtime v2 -> v2 key rotation ---
+
+const prevGlobalUserHash = (userId) => {
+    const salt = getSaltV2Prev();
+    return salt ? hmacV2WithSalt(salt, 'v2:global', userId) : null;
+};
+
+const prevCharacterUserHash = (userId, characterId) => {
+    const salt = getSaltV2Prev();
+    return salt ? hmacV2WithSalt(salt, 'v2:character', userId, String(characterId).trim()) : null;
+};
+
+const prevVoteHash = (userId, reviewId) => {
+    const salt = getSaltV2Prev();
+    return salt ? hmacV2WithSalt(salt, 'v2:vote', userId, String(reviewId)) : null;
+};
 
 // --- Legacy v1 (SHA-256) for zero-downtime dual-read & migration ---
 
@@ -70,24 +103,36 @@ const legacyVoteHash = (userId, reviewId) => {
     return sha256(`vote_${userId}_${String(reviewId)}_${salt}`);
 };
 
-// --- Dual-read helpers ---
+// --- Dual/multi-read helpers ---
 
 const allGlobalUserHashes = (userId) => {
-    const current = globalUserHash(userId);
-    if (!isLegacyHashEnabled() || !getSaltV1()) return [current];
-    return [current, legacyGlobalUserHash(userId)];
+    const hashes = [globalUserHash(userId)];
+    const prev = prevGlobalUserHash(userId);
+    if (prev && !hashes.includes(prev)) hashes.push(prev);
+    if (isLegacyHashEnabled() && getSaltV1()) {
+        hashes.push(legacyGlobalUserHash(userId));
+    }
+    return hashes;
 };
 
 const allCharacterUserHashes = (userId, characterId) => {
-    const current = characterUserHash(userId, characterId);
-    if (!isLegacyHashEnabled() || !getSaltV1()) return [current];
-    return [current, legacyCharacterUserHash(userId, characterId)];
+    const hashes = [characterUserHash(userId, characterId)];
+    const prev = prevCharacterUserHash(userId, characterId);
+    if (prev && !hashes.includes(prev)) hashes.push(prev);
+    if (isLegacyHashEnabled() && getSaltV1()) {
+        hashes.push(legacyCharacterUserHash(userId, characterId));
+    }
+    return hashes;
 };
 
 const allVoteHashes = (userId, reviewId) => {
-    const current = voteHash(userId, reviewId);
-    if (!isLegacyHashEnabled() || !getSaltV1()) return [current];
-    return [current, legacyVoteHash(userId, reviewId)];
+    const hashes = [voteHash(userId, reviewId)];
+    const prev = prevVoteHash(userId, reviewId);
+    if (prev && !hashes.includes(prev)) hashes.push(prev);
+    if (isLegacyHashEnabled() && getSaltV1()) {
+        hashes.push(legacyVoteHash(userId, reviewId));
+    }
+    return hashes;
 };
 
 const isReviewOwner = (review, userId) => {
@@ -103,9 +148,13 @@ module.exports = {
     LEGACY_HASH_VERSION,
     CURRENT_HASH_VERSION,
     isLegacyHashEnabled,
+    hasPrevSaltV2,
     globalUserHash,
     characterUserHash,
     voteHash,
+    prevGlobalUserHash,
+    prevCharacterUserHash,
+    prevVoteHash,
     legacyGlobalUserHash,
     legacyCharacterUserHash,
     legacyVoteHash,

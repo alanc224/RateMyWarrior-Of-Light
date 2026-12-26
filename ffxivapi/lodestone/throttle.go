@@ -1,8 +1,10 @@
 package lodestone
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -79,11 +81,53 @@ func (t *ThrottledRoundTripper) InCooldown() bool {
 	return time.Now().Before(t.CoolingDownUntil())
 }
 
+// CooldownRemaining returns the remaining cooldown duration, or 0 if not currently in cooldown.
+func (t *ThrottledRoundTripper) CooldownRemaining() time.Duration {
+	if remaining := time.Until(t.CoolingDownUntil()); remaining > 0 {
+		return remaining
+	}
+	return 0
+}
+
+type releaseOnCloseBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b *releaseOnCloseBody) Close() error {
+	defer b.release()
+	return b.ReadCloser.Close()
+}
+
 func laterOf(a, b time.Time) time.Time {
 	if a.After(b) {
 		return a
 	}
 	return b
+}
+
+// checkAdmission fails fast before acquiring the concurrency semaphore when an active cooldown
+// or already-queued pacing slot cannot fit within the caller's deadline plus MinRequestBudget.
+func (t *ThrottledRoundTripper) checkAdmission(ctx context.Context) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return nil
+	}
+
+	t.mu.Lock()
+	now := time.Now()
+	earliest := laterOf(laterOf(t.next, t.cooldownUntil), now)
+	t.mu.Unlock()
+
+	wait := earliest.Sub(now)
+	if deadline.Sub(now) < wait+MinRequestBudget {
+		retryAfter := wait
+		if retryAfter < time.Second {
+			retryAfter = time.Second
+		}
+		return &SaturatedError{RetryAfter: retryAfter}
+	}
+	return nil
 }
 
 // reserve claims the next outgoing slot. It returns how long the caller must wait and the slot's
@@ -124,16 +168,57 @@ func (t *ThrottledRoundTripper) release(reserved time.Time) {
 	}
 }
 
+// needsCooldownRetry checks whether a cooldown became active while the caller was sleeping.
+// If so, it rolls back the caller's reserved pacing slot (if untouched) so the caller can
+// re-check budget and re-reserve after the cooldown.
+func (t *ThrottledRoundTripper) needsCooldownRetry(reserved time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !time.Now().Before(t.cooldownUntil) {
+		return false
+	}
+	if !reserved.IsZero() && t.next.Equal(reserved) {
+		t.next = reserved.Add(-t.MinInterval)
+	}
+	return true
+}
+
 func (t *ThrottledRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err := r.Context().Err(); err != nil {
 		return nil, err
 	}
-
-	wait, reserved, err := t.reserve(r)
-	if err != nil {
+	if err := t.checkAdmission(r.Context()); err != nil {
 		return nil, err
 	}
-	if wait > 0 {
+
+	// Acquire the concurrency semaphore BEFORE reserving a pacing slot so cancelled semaphore
+	// waits can never leak slots, and hold it until the response body is closed.
+	sem := t.concurrencySem()
+	select {
+	case sem <- struct{}{}:
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
+
+	var releaseOnce sync.Once
+	releaseSem := func() {
+		releaseOnce.Do(func() { <-sem })
+	}
+	handoff := false
+	defer func() {
+		if !handoff {
+			releaseSem()
+		}
+	}()
+
+	for {
+		wait, reserved, err := t.reserve(r)
+		if err != nil {
+			return nil, err
+		}
+		if wait == 0 {
+			break
+		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-timer.C:
@@ -142,14 +227,13 @@ func (t *ThrottledRoundTripper) RoundTrip(r *http.Request) (*http.Response, erro
 			t.release(reserved)
 			return nil, r.Context().Err()
 		}
-	}
-
-	sem := t.concurrencySem()
-	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
-	case <-r.Context().Done():
-		return nil, r.Context().Err()
+		if err := r.Context().Err(); err != nil {
+			t.release(reserved)
+			return nil, err
+		}
+		if !t.needsCooldownRetry(reserved) {
+			break
+		}
 	}
 
 	rt := t.RoundTripper
@@ -157,10 +241,19 @@ func (t *ThrottledRoundTripper) RoundTrip(r *http.Request) (*http.Response, erro
 		rt = http.DefaultTransport
 	}
 	resp, err := rt.RoundTrip(r)
-	if err == nil && resp != nil {
-		t.observe(resp)
+	if err != nil || resp == nil {
+		return resp, err
 	}
-	return resp, err
+	t.observe(resp)
+	if resp.Body == nil {
+		return resp, nil
+	}
+	resp.Body = &releaseOnCloseBody{
+		ReadCloser: resp.Body,
+		release:    releaseSem,
+	}
+	handoff = true
+	return resp, nil
 }
 
 // observe starts a global cooldown when the upstream signals overload.
@@ -185,7 +278,13 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 		return DefaultCooldown
 	}
 	var d time.Duration
-	if secs, err := strconv.Atoi(value); err == nil {
+	if secs, err := strconv.ParseInt(value, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		if secs <= 0 {
+			return DefaultCooldown
+		}
+		if secs >= int64(MaxCooldown/time.Second) {
+			return MaxCooldown
+		}
 		d = time.Duration(secs) * time.Second
 	} else if at, err := http.ParseTime(value); err == nil {
 		d = at.Sub(now)

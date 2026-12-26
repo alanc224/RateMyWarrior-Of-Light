@@ -1,8 +1,6 @@
 module roob.re/ffxivapi
 
-go 1.25.0
-
-toolchain go1.25.4
+go 1.27.5
 
 require github.com/PuerkitoBio/goquery v1.12.0
 

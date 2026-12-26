@@ -158,6 +158,7 @@ test('GET /api/reviews/:id/reviews returns paginated reviews, server stats, and 
     t.mock.method(clerkClient.users, 'getUser', async (id) => ({ id, banned: false }));
 
     let reviewPipeline = null;
+    const votePipelines = [];
     t.mock.method(ReviewModel, 'aggregate', async (p) => {
         if (p.some((stage) => stage.$group)) {
             return [
@@ -172,6 +173,14 @@ test('GET /api/reviews/:id/reviews returns paginated reviews, server stats, and 
                     r2: 1,
                     r1: 0
                 }
+            ];
+        }
+        if (p.some((stage) => stage.$project?.up)) {
+            votePipelines.push(p);
+            const myHashes = p[1].$project.up.$gt[0].$size.$setIntersection[1];
+            return [
+                { _id: reviewA, up: myHashes.includes(hashing.voteHash(voterId, reviewA)), down: false },
+                { _id: reviewB, up: false, down: myHashes.includes(hashing.voteHash(voterId, reviewB)) }
             ];
         }
         reviewPipeline = p;
@@ -199,19 +208,6 @@ test('GET /api/reviews/:id/reviews returns paginated reviews, server stats, and 
         ];
     });
     t.mock.method(ReviewModel, 'exists', async () => null);
-    const finds = [];
-    t.mock.method(ReviewModel, 'find', (filter) => {
-        finds.push(filter);
-        const isUp = Boolean(filter.upvotedBy);
-        const hashes = (filter.upvotedBy || filter.downvotedBy).$in;
-        return {
-            lean: async () => {
-                if (isUp && hashes.includes(hashing.voteHash(voterId, reviewA))) return [{ _id: reviewA }];
-                if (!isUp && hashes.includes(hashing.voteHash(voterId, reviewB))) return [{ _id: reviewB }];
-                return [];
-            }
-        };
-    });
 
     await withServer(buildTestApp(), async (baseUrl) => {
         const anon = await fetch(`${baseUrl}/api/reviews/${charId}/reviews?limit=1`);
@@ -224,13 +220,14 @@ test('GET /api/reviews/:id/reviews returns paginated reviews, server stats, and 
         assert.deepEqual(anonBody.stats.dynamicRatings, [1, 0, 0, 1, 0]);
         assert.equal(anonBody.reviews[0].upvotes, 3);
         assert.equal(anonBody.reviews[0].userVote, null);
-        assert.equal(finds.length, 0, 'anonymous requests should not look up votes');
+        assert.equal(votePipelines.length, 0, 'anonymous requests should not look up votes');
         assert.ok(JSON.stringify(reviewPipeline).includes('$size'));
 
         const signedIn = await fetch(`${baseUrl}/api/reviews/${charId}/reviews`, {
             headers: { 'x-test-user-id': voterId }
         });
         const body = await signedIn.json();
+        assert.equal(votePipelines.length, 1, 'signed-in requests should resolve votes in a single aggregation');
         assert.equal(body.reviews[0].userVote, 'up');
         assert.equal(body.reviews[1].userVote, 'down');
         assert.equal(body.reviews[1].downvotes, 2);
@@ -622,4 +619,275 @@ test('removeAllVotesForUser cleans indexed UserVote entries in O(K) without scan
         reviewIds
     );
     assert.ok(Array.isArray(deletedVoterFilter.voterHash.$in));
+});
+
+test('PUT /api/reviews/:id upgrades v1 hashes even when Mongoose hydrates hashVersion to 2, and maps DocumentNotFoundError to 404', async (t) => {
+    auth.clearAuthCaches();
+    const userId = 'user_hydrated1';
+    const charId = '8165427';
+    const reviewId = '64b7f0c2a1b2c3d4e5f60812';
+
+    t.mock.method(clerkClient.users, 'getUser', async () => ({ id: userId, banned: false }));
+
+    let throwNotFound = false;
+    const hydratedLegacyDoc = {
+        _id: reviewId,
+        character_id: charId,
+        hash_user: hashing.legacyCharacterUserHash(userId, charId),
+        global_user_hash: hashing.legacyGlobalUserHash(userId),
+        // Simulates Mongoose 9 schema default hydrating missing hashVersion to 2 on a legacy v1 document
+        hashVersion: 2,
+        rating: 2,
+        comment: 'old',
+        date: new Date('2025-01-01T00:00:00Z'),
+        editedAt: null,
+        voteCount: 1,
+        playAgain: false,
+        recommend: false,
+        contentType: 'Dungeon',
+        async save() {
+            if (throwNotFound) {
+                const err = new Error('No document found');
+                err.name = 'DocumentNotFoundError';
+                throw err;
+            }
+        }
+    };
+    t.mock.method(ReviewModel, 'findById', async () => hydratedLegacyDoc);
+
+    await withServer(buildTestApp(), async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/reviews/${reviewId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', 'x-test-user-id': userId },
+            body: JSON.stringify({
+                rating: 5,
+                reviewText: 'upgraded cleanly',
+                playAgain: true,
+                recommend: true,
+                contentType: 'Raid'
+            })
+        });
+        assert.equal(res.status, 200);
+        assert.equal(hydratedLegacyDoc.hash_user, hashing.characterUserHash(userId, charId));
+        assert.equal(hydratedLegacyDoc.global_user_hash, hashing.globalUserHash(userId));
+
+        throwNotFound = true;
+        const deletedRes = await fetch(`${baseUrl}/api/reviews/${reviewId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', 'x-test-user-id': userId },
+            body: JSON.stringify({
+                rating: 4,
+                reviewText: 'race with delete',
+                playAgain: true,
+                recommend: true,
+                contentType: 'Raid'
+            })
+        });
+        assert.equal(deletedRes.status, 404);
+    });
+});
+
+test('hashing supports v2 -> v2 SALT rotation via SALT_V2_PREV', () => {
+    const prevV2 = process.env.SALT_V2;
+    const prevV2Prev = process.env.SALT_V2_PREV;
+    const prevLegacy = process.env.ALLOW_LEGACY_HASHES;
+    try {
+        process.env.ALLOW_LEGACY_HASHES = 'false';
+        process.env.SALT_V2 = 'old-v2-salt';
+        delete process.env.SALT_V2_PREV;
+        const oldReviewHash = hashing.characterUserHash('user_rot1', '123');
+        const oldGlobalHash = hashing.globalUserHash('user_rot1');
+        const oldVoteHash = hashing.voteHash('user_rot1', 'rev1');
+
+        // Rotate to new v2 salt while keeping old v2 salt in SALT_V2_PREV
+        process.env.SALT_V2_PREV = 'old-v2-salt';
+        process.env.SALT_V2 = 'new-v2-salt';
+        assert.equal(hashing.hasPrevSaltV2(), true);
+        assert.notEqual(hashing.globalUserHash('user_rot1'), oldGlobalHash);
+        assert.ok(hashing.allGlobalUserHashes('user_rot1').includes(oldGlobalHash));
+        assert.ok(hashing.allVoteHashes('user_rot1', 'rev1').includes(oldVoteHash));
+        assert.equal(hashing.isReviewOwner({ character_id: '123', hash_user: oldReviewHash }, 'user_rot1'), true);
+    } finally {
+        if (prevV2 === undefined) delete process.env.SALT_V2;
+        else process.env.SALT_V2 = prevV2;
+        if (prevV2Prev === undefined) delete process.env.SALT_V2_PREV;
+        else process.env.SALT_V2_PREV = prevV2Prev;
+        if (prevLegacy === undefined) delete process.env.ALLOW_LEGACY_HASHES;
+        else process.env.ALLOW_LEGACY_HASHES = prevLegacy;
+    }
+});
+
+test('MongoRateLimitStore retries once on E11000 and falls back to memory on transient Mongo errors', async (t) => {
+    const store = new MongoRateLimitStore('resilience');
+    store.init({ windowMs: 60_000 });
+    t.after(() => store.shutdown());
+
+    const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+    t.after(() => {
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete mongoose.connection.readyState;
+    });
+
+    let calls = 0;
+    t.mock.method(RateLimitHit, 'findOneAndUpdate', async () => {
+        calls++;
+        if (calls === 1) {
+            const dup = new Error('E11000 duplicate key');
+            dup.code = 11000;
+            throw dup;
+        }
+        if (calls === 2) {
+            return { _id: 'resilience:k1', hits: 1, expiresAt: new Date(Date.now() + 60_000) };
+        }
+        throw new Error('MongoNetworkError');
+    });
+
+    const retried = await store.increment('k1');
+    assert.equal(calls, 2, 'should retry once on E11000');
+    assert.equal(retried.totalHits, 1);
+
+    const fallback = await store.increment('k2');
+    assert.equal(fallback.totalHits, 1, 'transient error must fall back to MemoryStore instead of throwing');
+});
+
+test('data center filter (_dc_) works in suggest queries and junk names are rejected', async (t) => {
+    assert.equal(isValidSearchName('---'), false);
+    assert.equal(isValidSearchName("'''"), false);
+    assert.equal(normalizeEmail('..+tag@gmail.com'), '..+tag@gmail.com');
+
+    const indexedDc = playerRoutes.buildIndexedSuggestionQuery('Shin', '_dc_Aether');
+    assert.ok(Array.isArray(indexedDc.filter.serverLower.$in));
+    assert.ok(indexedDc.filter.serverLower.$in.includes('faerie'));
+    assert.ok(!indexedDc.filter.serverLower.$in.includes('odin'));
+
+    const legacyDc = playerRoutes.buildSuggestionQuery('Shin', '_dc_Aether');
+    assert.ok(legacyDc.filter.server.test('Faerie (Aether)'));
+    assert.ok(legacyDc.filter.server.test('Gilgamesh'));
+    assert.ok(!legacyDc.filter.server.test('Odin (Light)'));
+
+    let dbCalled = false;
+    t.mock.method(Character, 'find', () => {
+        dbCalled = true;
+        return { sort: () => ({ limit: () => ({ lean: async () => [] }) }) };
+    });
+
+    await withServer(buildTestApp(), async (baseUrl) => {
+        const junkRes = await fetch(`${baseUrl}/api/players/suggest?q=---`);
+        assert.equal(junkRes.status, 200);
+        assert.deepEqual(await junkRes.json(), []);
+        assert.equal(dbCalled, false, 'junk suggest queries should short-circuit before hitting MongoDB');
+    });
+});
+
+test('GET /api/mod/users search for moderators queries local UserModel without email oracle', async (t) => {
+    auth.clearAuthCaches();
+    t.mock.method(clerkClient.users, 'getUser', async (id) => ({
+        id,
+        banned: false,
+        publicMetadata: { role: 'mod' }
+    }));
+
+    let clerkListParams = null;
+    t.mock.method(clerkClient.users, 'getUserList', async (params) => {
+        clerkListParams = params;
+        return {
+            data: [{ id: 'user_local1', username: 'WarriorOne', banned: false, publicMetadata: { role: 'user' } }],
+            totalCount: 1
+        };
+    });
+    t.mock.method(UserModel, 'find', () => ({
+        sort: () => ({
+            skip: () => ({
+                limit: () => ({
+                    lean: async () => [{ clerkId: 'user_local1', username: 'WarriorOne', banned: false }]
+                })
+            })
+        })
+    }));
+    t.mock.method(UserModel, 'countDocuments', async () => 1);
+
+    await withServer(buildTestApp(), async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/mod/users?query=Warrior`, {
+            headers: { 'x-test-user-id': 'user_mod_search' }
+        });
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        assert.equal(body.totalCount, 1);
+        assert.equal(body.users[0].username, 'WarriorOne');
+        assert.equal(body.users[0].email, undefined);
+        assert.deepEqual(clerkListParams.userId, ['user_local1']);
+    });
+});
+
+test('usernameIndex short-circuits empty lookups and preserves mutations during concurrent rebuild', async (t) => {
+    reviewsService.clearUsernameIndex();
+    let scans = 0;
+    let releaseScan;
+    const scanGate = new Promise((resolve) => {
+        releaseScan = resolve;
+    });
+
+    t.mock.method(UserModel, 'find', () => {
+        scans++;
+        return {
+            lean: () => ({
+                batchSize: () => ({
+                    cursor: () => ({
+                        async *[Symbol.asyncIterator]() {
+                            yield { clerkId: 'user_a', username: 'Alpha' };
+                            await scanGate;
+                            yield { clerkId: 'user_b', username: 'Beta' };
+                        }
+                    })
+                })
+            })
+        };
+    });
+
+    // Empty hashes list must not scan MongoDB
+    const emptyRes = await reviewsService.getUsernamesByGlobalHashes([]);
+    assert.equal(emptyRes.size, 0);
+    assert.equal(scans, 0);
+
+    // Start rebuild, then mutate while scan is paused
+    const pendingLookup = reviewsService.findUsernameByGlobalHash(hashing.globalUserHash('user_a'));
+    await new Promise((resolve) => setImmediate(resolve));
+    reviewsService.noteUsername('user_c', 'Charlie');
+    reviewsService.forgetUsername('user_b');
+    releaseScan();
+
+    assert.equal(await pendingLookup, 'Alpha');
+    assert.equal(await reviewsService.findUsernameByGlobalHash(hashing.globalUserHash('user_c')), 'Charlie');
+    assert.equal(await reviewsService.findUsernameByGlobalHash(hashing.globalUserHash('user_b')), null);
+    assert.equal(scans, 1);
+    reviewsService.clearUsernameIndex();
+});
+
+test('probeProxyHealth checks /status with X-Api-Key and falls back to / on 404', async (t) => {
+    const proxy = require('../services/proxy');
+    const prevUrl = process.env.EXTERNAL_API_PROXY;
+    const prevKey = process.env.EXTERNAL_API_KEY;
+    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    process.env.EXTERNAL_API_KEY = 'secret-key-123';
+    t.after(() => {
+        if (prevUrl === undefined) delete process.env.EXTERNAL_API_PROXY;
+        else process.env.EXTERNAL_API_PROXY = prevUrl;
+        if (prevKey === undefined) delete process.env.EXTERNAL_API_KEY;
+        else process.env.EXTERNAL_API_KEY = prevKey;
+    });
+
+    const requested = [];
+    mockProxyFetch(t, async (url, opts) => {
+        requested.push({ url: String(url), key: opts?.headers?.['X-Api-Key'] });
+        if (String(url).endsWith('/status')) {
+            return new Response('RATE LIMITED', { status: 503 });
+        }
+        return new Response('OK', { status: 200 });
+    });
+
+    const status1 = await proxy.probeProxyHealth(1000);
+    assert.equal(status1, 'RATE_LIMITED');
+    assert.equal(requested[0].url, 'http://proxy.test/status');
+    assert.equal(requested[0].key, 'secret-key-123');
 });

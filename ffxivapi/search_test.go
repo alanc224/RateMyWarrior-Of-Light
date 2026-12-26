@@ -212,6 +212,8 @@ func TestTitleCase(t *testing.T) {
 		"  faerie  ":    "Faerie",
 		"_dc_Aether":    "_dc_Aether",
 		"_dc_aether":    "_dc_Aether",
+		"_dc_AETHER":    "_dc_Aether",
+		"_DC_AETHER":    "_dc_Aether",
 		"_DC_Elemental": "_dc_Elemental",
 		"_dc_":          "_dc_",
 		"":              "",
@@ -254,9 +256,14 @@ func TestSearchPage_InvalidQueries(t *testing.T) {
 	client := &mapLodestoneClient{pages: map[string]string{}}
 	api := &FFXIVAPI{Lodestone: client}
 
-	for _, name := range []string{"Shin Sakura Extra", `""`, "   "} {
+	for _, name := range []string{"Shin Sakura Extra", `""`, "   ", "---", "'''", "Cloud123", strings.Repeat("a", 16)} {
 		if _, err := api.SearchPage(name, "", 1); !errors.Is(err, ErrInvalidQuery) {
 			t.Errorf("SearchPage(%q) error = %v, want ErrInvalidQuery", name, err)
+		}
+	}
+	for _, world := range []string{"NotAWorld", "_dc_FakeDC"} {
+		if _, err := api.SearchPage("Cloud", world, 1); !errors.Is(err, ErrInvalidQuery) {
+			t.Errorf("SearchPage(world=%q) error = %v, want ErrInvalidQuery", world, err)
 		}
 	}
 	if _, err := api.SearchPage("Shin", "", MaxSearchPages+1); !errors.Is(err, ErrInvalidQuery) {

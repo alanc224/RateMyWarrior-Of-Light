@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import Modal from '../../components/Modal/Modal';
 import FeedbackBanner from '../../components/FeedbackBanner/FeedbackBanner';
 import ReportsTable from './ReportsTable';
@@ -27,6 +28,7 @@ type ModTab = 'reports' | 'users';
 export default function ModToolsPage() {
   useDocumentTitle('Moderator Tools');
 
+  const queryClient = useQueryClient();
   const { user: currentUser, role: currentRole } = useUserRole();
   const { getApiToken, requireApiToken } = useApiToken();
 
@@ -34,8 +36,10 @@ export default function ModToolsPage() {
   const reportsTabRef = useRef<HTMLButtonElement>(null);
   const usersTabRef = useRef<HTMLButtonElement>(null);
 
-  const [reports, setReports] = useState<ModReport[]>([]);
-  const [totalReports, setTotalReports] = useState<number | null>(null);
+  const [reportsState, setReportsState] = useState<{
+    items: ModReport[];
+    totalCount: number | null;
+  }>({ items: [], totalCount: null });
   const [reportsLoading, setReportsLoading] = useState(true);
 
   const [users, setUsers] = useState<ModUserAccount[]>([]);
@@ -52,8 +56,9 @@ export default function ModToolsPage() {
   const [userToDelete, setUserToDelete] = useState<ModUserAccount | null>(null);
   const [isDeletingUser, setIsDeletingUser] = useState(false);
   const [userToToggleBan, setUserToToggleBan] = useState<ModUserAccount | null>(null);
+  const [banModalError, setBanModalError] = useState<string | null>(null);
   const [busyUserIds, setBusyUserIds] = useState<Set<string>>(() => new Set());
-  const [busyReportIds, setBusyReportIds] = useState<Set<string>>(() => new Set());
+  const [busyReviewIds, setBusyReviewIds] = useState<Set<string>>(() => new Set());
 
   const currentUsersKey = `${appliedSearch}|${usersPage}|${usersRefreshNonce}`;
 
@@ -72,8 +77,7 @@ export default function ModToolsPage() {
 
         const data = await fetchModReports(token, controller.signal);
         if (!controller.signal.aborted) {
-          setReports(data.reports);
-          setTotalReports(data.totalCount);
+          setReportsState({ items: data.reports, totalCount: data.totalCount });
         }
       } catch (err) {
         if (!isAbortError(err) && !controller.signal.aborted) {
@@ -153,18 +157,29 @@ export default function ModToolsPage() {
     });
   }, []);
 
-  const setReportBusy = useCallback((reportId: string, busy: boolean) => {
-    setBusyReportIds((prev) => {
+  const setReviewBusy = useCallback((reviewId: string, busy: boolean) => {
+    setBusyReviewIds((prev) => {
       const next = new Set(prev);
-      if (busy) next.add(reportId);
-      else next.delete(reportId);
+      if (busy) next.add(reviewId);
+      else next.delete(reviewId);
       return next;
     });
   }, []);
 
+  const openBanModal = (account: ModUserAccount) => {
+    setBanModalError(null);
+    setUserToToggleBan(account);
+  };
+
+  const closeBanModal = () => {
+    setBanModalError(null);
+    setUserToToggleBan(null);
+  };
+
   const confirmToggleBan = async (account: ModUserAccount) => {
     if (busyUserIds.has(account.id)) return;
     const nextBanned = account.status === 'active';
+    setBanModalError(null);
     setActionError(null);
     setUserBusy(account.id, true);
     try {
@@ -173,10 +188,10 @@ export default function ModToolsPage() {
       setUsers((prev) =>
         prev.map((u) => (u.id === account.id ? { ...u, status: data.status } : u))
       );
-      setUserToToggleBan(null);
+      closeBanModal();
     } catch (err) {
       logger.error('Ban action failed:', err);
-      setActionError(err instanceof Error ? err.message : 'Failed to change account status.');
+      setBanModalError(err instanceof Error ? err.message : 'Failed to change account status.');
     } finally {
       setUserBusy(account.id, false);
     }
@@ -218,11 +233,17 @@ export default function ModToolsPage() {
       }
       setUsersRefreshNonce((n) => n + 1);
 
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['adminStats'] }),
+        queryClient.invalidateQueries({ queryKey: ['reviews'] }),
+        queryClient.invalidateQueries({ queryKey: ['userReviews'] }),
+        queryClient.invalidateQueries({ queryKey: ['search'] }),
+      ]);
+
       // Best-effort refresh of reports tied to the deleted user's reviews (never mask delete success)
       try {
         const freshReports = await fetchModReports(token);
-        setReports(freshReports.reports);
-        setTotalReports(freshReports.totalCount);
+        setReportsState({ items: freshReports.reports, totalCount: freshReports.totalCount });
       } catch (refreshErr) {
         logger.warn('Could not refresh reports after user deletion:', refreshErr);
       }
@@ -236,25 +257,43 @@ export default function ModToolsPage() {
   };
 
   const handleReportAction = async (report: ModReport, action: 'keep' | 'delete') => {
-    if (busyReportIds.has(report._id)) return;
+    if (busyReviewIds.has(report.reviewId)) return;
     setActionError(null);
-    setReportBusy(report._id, true);
+    setReviewBusy(report.reviewId, true);
     try {
       const token = await requireApiToken();
       await processModReport(report._id, action, token);
       // Both "keep" and "delete" resolve every open report pointing at this review
-      const removedCount = Math.max(
-        1,
-        reports.filter((r) => r.reviewId === report.reviewId).length
-      );
-      setReports((prev) => prev.filter((r) => r.reviewId !== report.reviewId));
-      setTotalReports((prev) => (prev !== null ? Math.max(0, prev - removedCount) : prev));
+      setReportsState((prev) => {
+        const remaining = prev.items.filter((r) => r.reviewId !== report.reviewId);
+        const removedCount = Math.max(1, prev.items.length - remaining.length);
+        return {
+          items: remaining,
+          totalCount: prev.totalCount !== null ? Math.max(0, prev.totalCount - removedCount) : null,
+        };
+      });
+      if (action === 'delete') {
+        void Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['adminStats'] }),
+          queryClient.invalidateQueries({ queryKey: ['reviews'] }),
+          queryClient.invalidateQueries({ queryKey: ['userReviews'] }),
+          queryClient.invalidateQueries({ queryKey: ['search'] }),
+        ]);
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ['adminStats'] });
+      }
     } catch (err) {
       logger.error('Report action failed:', err);
       setActionError(err instanceof Error ? err.message : 'Failed to process report.');
     } finally {
-      setReportBusy(report._id, false);
+      setReviewBusy(report.reviewId, false);
     }
+  };
+
+  const handleRetryUsers = () => {
+    loadedUsersKeyRef.current = null;
+    setActionError(null);
+    setUsersRefreshNonce((n) => n + 1);
   };
 
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
@@ -302,7 +341,7 @@ export default function ModToolsPage() {
           onClick={() => setActiveTab('reports')}
           onKeyDown={handleTabKeyDown}
         >
-          Pending Reports{totalReports !== null ? ` (${totalReports})` : ''}
+          Pending Reports{reportsState.totalCount !== null ? ` (${reportsState.totalCount})` : ''}
         </button>
         <button
           ref={usersTabRef}
@@ -328,8 +367,8 @@ export default function ModToolsPage() {
             </p>
           ) : (
             <ReportsTable
-              reports={reports}
-              busyReportIds={busyReportIds}
+              reports={reportsState.items}
+              busyReviewIds={busyReviewIds}
               onAction={handleReportAction}
             />
           )}
@@ -340,10 +379,11 @@ export default function ModToolsPage() {
         <div id="mod-panel-users" role="tabpanel" aria-labelledby="mod-tab-users">
           <UsersTable
             users={users}
-            totalCount={totalUsers ?? users.length}
+            totalCount={totalUsers}
             page={usersPage}
             pageSize={USERS_PAGE_SIZE}
             loading={isUsersLoading}
+            loadFailed={usersLoadFailed}
             searchInput={searchInput}
             currentRole={currentRole}
             currentUserId={currentUser?.id}
@@ -356,7 +396,8 @@ export default function ModToolsPage() {
               setUsersRefreshNonce((n) => n + 1);
             }}
             onPageChange={setUsersPage}
-            onRequestToggleBan={setUserToToggleBan}
+            onRetry={handleRetryUsers}
+            onRequestToggleBan={openBanModal}
             onChangeRole={handleChangeRole}
             onRequestDelete={setUserToDelete}
           />
@@ -367,7 +408,7 @@ export default function ModToolsPage() {
         <Modal
           titleId="mod-ban-title"
           title={userToToggleBan.status === 'active' ? 'Ban Account' : 'Unban Account'}
-          onClose={() => setUserToToggleBan(null)}
+          onClose={closeBanModal}
           closeDisabled={isBanBusy}
         >
           <p>
@@ -382,12 +423,17 @@ export default function ModToolsPage() {
               </>
             )}
           </p>
+          {banModalError && (
+            <p className="modal-error" role="alert">
+              {banModalError}
+            </p>
+          )}
           <div className="modal-actions">
             <button
               type="button"
               className="modal-btn modal-btn--cancel"
               disabled={isBanBusy}
-              onClick={() => setUserToToggleBan(null)}
+              onClick={closeBanModal}
             >
               Cancel
             </button>

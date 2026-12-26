@@ -65,8 +65,8 @@ func NormalizeWorld(raw string) (string, bool) {
 }
 
 // IsValidSearchName validates an FFXIV character search query (1 or 2 words of ASCII letters,
-// apostrophes, or hyphens, up to 15 characters each — matching FFXIV's global character naming rules
-// across NA, EU, JP, and Oceania).
+// apostrophes, or hyphens, up to 15 characters each, with at least one ASCII letter per word —
+// matching FFXIV's global character naming rules across NA, EU, JP, and Oceania).
 func IsValidSearchName(raw string) bool {
 	cleaned := sanitizeQuery(raw)
 	if cleaned == "" {
@@ -80,12 +80,19 @@ func IsValidSearchName(raw string) bool {
 		if len(word) == 0 || len(word) > maxSearchWordLength {
 			return false
 		}
+		hasLetter := false
 		for i := 0; i < len(word); i++ {
 			b := word[i]
-			isLetter := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-			if !isLetter && b != '\'' && b != '-' {
+			if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+				hasLetter = true
+				continue
+			}
+			if b != '\'' && b != '-' {
 				return false
 			}
+		}
+		if !hasLetter {
+			return false
 		}
 	}
 	return true

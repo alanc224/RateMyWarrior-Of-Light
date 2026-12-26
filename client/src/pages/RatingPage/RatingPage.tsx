@@ -6,7 +6,7 @@ import RatingScale from '../../components/RatingComponents/RatingScale/RatingSca
 import RatingYesNo from '../../components/RatingComponents/RatingYesNo/RatingYesNo';
 import FeedbackBanner from '../../components/FeedbackBanner/FeedbackBanner';
 import './RatingPage.css';
-import { normalizeCharacter } from '../../utils/character';
+import { isValidCharacterId, normalizeCharacter } from '../../utils/character';
 import type { CharacterSummary } from '../../utils/character';
 import type { ReviewItem } from '../../types/review';
 import { readRatingPageState } from '../../types/navigation';
@@ -37,18 +37,21 @@ const RatingPage = () => {
   const { isSignedIn, isLoaded, getApiToken, requireApiToken } = useApiToken();
   const { openSignIn } = useClerk();
 
+  const validId = isValidCharacterId(id);
   const routerState = readRatingPageState(location.state);
-  const passedEditReview = routerState.editReviewData ?? null;
+  const initialPassed = validId
+    ? normalizeCharacter(routerState.character ?? location.state)
+    : null;
+  const hasInitialMatchingPassed = Boolean(initialPassed && initialPassed.id === id);
+  const passedEditReview = hasInitialMatchingPassed ? (routerState.editReviewData ?? null) : null;
 
   const [editReview, setEditReview] = useState<EditableReview | null>(passedEditReview);
   const isEditing = !!editReview;
 
   const [character, setCharacter] = useState<CharacterSummary | null>(() => {
-    const passed = normalizeCharacter(routerState.character ?? location.state);
-    if (passed && passed.id === id) return passed;
-    return id
-      ? (queryClient.getQueryData<CharacterSummary | null>(queryKeys.character(id)) ?? null)
-      : null;
+    if (!validId) return null;
+    if (hasInitialMatchingPassed && initialPassed) return initialPassed;
+    return queryClient.getQueryData<CharacterSummary | null>(queryKeys.character(id)) ?? null;
   });
 
   const [rating, setRating] = useState(passedEditReview ? passedEditReview.rating : 0);
@@ -62,8 +65,10 @@ const RatingPage = () => {
   const [contentType, setContentType] = useState<string>(
     passedEditReview?.contentType || CONTENT_TYPES[0]
   );
-  const [pageLoading, setPageLoading] = useState(!character);
-  const [checkingExistingReview, setCheckingExistingReview] = useState(!passedEditReview);
+  const [pageLoading, setPageLoading] = useState(validId && !character);
+  const [checkingExistingReview, setCheckingExistingReview] = useState(
+    validId && !passedEditReview
+  );
   const [submitLoading, setSubmitLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Non-blocking notices (switched to edit mode, couldn't check for an existing review, ...)
@@ -93,14 +98,23 @@ const RatingPage = () => {
   };
 
   useEffect(() => {
+    hasTypedRef.current = false;
+    setError(null);
+    setNotice(null);
+
+    if (!validId) {
+      applyReviewToForm(null);
+      setCharacter(null);
+      setError('No valid character ID found in the URL path.');
+      setPageLoading(false);
+      return;
+    }
+
     const state = readRatingPageState(location.state);
     const passed = normalizeCharacter(state.character ?? location.state);
     const hasMatchingPassed = Boolean(passed && passed.id === id);
     const nextEdit = hasMatchingPassed ? (state.editReviewData ?? null) : null;
-    hasTypedRef.current = false;
     applyReviewToForm(nextEdit);
-    setError(null);
-    setNotice(null);
 
     if (hasMatchingPassed && passed) {
       setCharacter(passed);
@@ -108,9 +122,8 @@ const RatingPage = () => {
       return;
     }
 
-    const cached = id
-      ? (queryClient.getQueryData<CharacterSummary | null>(queryKeys.character(id)) ?? null)
-      : null;
+    const cached =
+      queryClient.getQueryData<CharacterSummary | null>(queryKeys.character(id)) ?? null;
     if (cached && cached.id === id) {
       setCharacter(cached);
       setPageLoading(false);
@@ -119,12 +132,6 @@ const RatingPage = () => {
 
     const controller = new AbortController();
     const loadCharacter = async () => {
-      if (!id) {
-        setCharacter(null);
-        setError('No valid character ID found in the URL path.');
-        setPageLoading(false);
-        return;
-      }
       try {
         setCharacter(null);
         setPageLoading(true);
@@ -152,12 +159,18 @@ const RatingPage = () => {
     return () => {
       controller.abort();
     };
-  }, [id, location.state, queryClient]);
+  }, [id, validId, location.state, queryClient]);
 
   // Recover edit mode after a browser refresh (or direct URL visit) using a DB-only lookup
   useEffect(() => {
+    if (!validId) {
+      setCheckingExistingReview(false);
+      return;
+    }
     const state = readRatingPageState(location.state);
-    if (state.editReviewData || !id) {
+    const passed = normalizeCharacter(state.character ?? location.state);
+    const hasMatchingPassed = Boolean(passed && passed.id === id);
+    if (hasMatchingPassed && state.editReviewData) {
       setCheckingExistingReview(false);
       return;
     }
@@ -208,7 +221,7 @@ const RatingPage = () => {
     };
     // switchToExistingReview only touches state setters and refs
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, location.state, isLoaded, isSignedIn, getApiToken]);
+  }, [id, validId, location.state, isLoaded, isSignedIn, getApiToken]);
 
   // A 409 means a review already exists: load it and switch to update mode
   const recoverFromDuplicate = async (characterId: string, token: string) => {
@@ -274,9 +287,10 @@ const RatingPage = () => {
         await createReview(reviewData, token);
       }
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.reviews(character.id) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.userReviews() }),
+        queryClient.invalidateQueries({ queryKey: ['reviews', character.id] }),
+        queryClient.invalidateQueries({ queryKey: ['userReviews'] }),
         queryClient.invalidateQueries({ queryKey: ['search'] }),
+        queryClient.invalidateQueries({ queryKey: ['adminStats'] }),
       ]);
       // Replace so Back from the character page doesn't return to a stale form
       navigate(`/detailpage/${encodeURIComponent(character.id)}`, {

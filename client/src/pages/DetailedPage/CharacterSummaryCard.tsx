@@ -104,7 +104,7 @@ export default function CharacterSummaryCard({
               aria-label="View character on FFLogs"
               onClick={onOpenFFLogs}
             >
-              <img src={favicon1} alt="FFLogs" width={64} height={64} />
+              <img src={favicon1} alt="" width={64} height={64} />
             </button>
             <button
               type="button"
@@ -112,7 +112,7 @@ export default function CharacterSummaryCard({
               aria-label="View character on Tomestone"
               onClick={onOpenTomestone}
             >
-              <img src={iconImg} alt="Tomestone" width={128} height={128} />
+              <img src={iconImg} alt="" width={128} height={128} />
             </button>
             <button
               type="button"
@@ -120,7 +120,7 @@ export default function CharacterSummaryCard({
               aria-label="View character on the Lodestone"
               onClick={onOpenLodestone}
             >
-              <img src={lodestone} alt="Lodestone" width={96} height={96} />
+              <img src={lodestone} alt="" width={96} height={96} />
             </button>
           </div>
         </div>

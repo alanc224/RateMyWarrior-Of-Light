@@ -1,5 +1,5 @@
 import { useNavigate, Link } from 'react-router-dom';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import Logo from '../../assets/homepage/logo-nav.webp';
 import './Header.css';
 import WorldSelector from '../WorldSelector/WorldSelector';
@@ -13,6 +13,8 @@ const Header = () => {
   const [searchName, setSearchName] = useState('');
   const [searchWorld, setSearchWorld] = useState('');
   const [isMobileSearchActive, setIsMobileSearchActive] = useState(false);
+  const mobileTriggerRef = useRef<HTMLButtonElement>(null);
+  const restoreMobileFocusRef = useRef(false);
 
   // Close mobile search bar if viewport widens past the mobile breakpoint while open
   useEffect(() => {
@@ -20,11 +22,20 @@ const Header = () => {
 
     const handleResize = () => {
       if (window.innerWidth > 768) {
+        restoreMobileFocusRef.current = false;
         setIsMobileSearchActive(false);
       }
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
+  }, [isMobileSearchActive]);
+
+  // Restore focus to the mobile search trigger button after closing the mobile search bar
+  useEffect(() => {
+    if (!isMobileSearchActive && restoreMobileFocusRef.current) {
+      restoreMobileFocusRef.current = false;
+      mobileTriggerRef.current?.focus();
+    }
   }, [isMobileSearchActive]);
 
   // The world is optional; searching without one covers every world
@@ -99,6 +110,7 @@ const Header = () => {
           </div>
 
           <button
+            ref={mobileTriggerRef}
             type="button"
             aria-label="Open search"
             className="header-mobile-trigger-btn"
@@ -115,7 +127,10 @@ const Header = () => {
               type="button"
               aria-label="Close search"
               className="header-close-search-btn"
-              onClick={() => setIsMobileSearchActive(false)}
+              onClick={() => {
+                restoreMobileFocusRef.current = true;
+                setIsMobileSearchActive(false);
+              }}
             >
               <span aria-hidden="true">✕</span>
             </button>

@@ -1,13 +1,13 @@
 // FFXIV World Data organized by Data Center
 // Source: https://na.finalfantasyxiv.com/lodestone/worldstatus/
 
-interface World {
+export interface World {
   name: string;
   dataCenter: string;
   region: string;
 }
 
-interface DataCenter {
+export interface DataCenter {
   name: string;
   region: string;
   worlds: string[];
@@ -137,3 +137,12 @@ export const allWorlds: World[] = Object.entries(dataCenters).flatMap(([region, 
     }))
   )
 );
+
+// Pre-indexed lowercase lookup map for O(1) world resolution
+export const WORLD_BY_LOWER: ReadonlyMap<string, World> = new Map(
+  allWorlds.map((world) => [world.name.toLowerCase(), world])
+);
+
+export function findWorldByName(name: string): World | undefined {
+  return WORLD_BY_LOWER.get(name.trim().toLowerCase());
+}

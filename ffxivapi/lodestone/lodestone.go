@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strings"
@@ -54,6 +54,12 @@ func CanonServerFromRegion(region string) string {
 // redirects that stay on the same scheme and host as server.
 func RedirectPolicy(server *url.URL) func(req *http.Request, via []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
+		if server == nil || server.Scheme == "" || server.Host == "" {
+			return errors.New("refusing redirect: no allowed server configured")
+		}
+		if req == nil || req.URL == nil {
+			return errors.New("refusing redirect: missing request URL")
+		}
 		if len(via) >= MaxRedirects {
 			return fmt.Errorf("stopped after %d redirects", MaxRedirects)
 		}
@@ -62,6 +68,29 @@ func RedirectPolicy(server *url.URL) func(req *http.Request, via []*http.Request
 		}
 		return nil
 	}
+}
+
+func stripURLQuery(raw string) string {
+	if parsed, err := url.Parse(raw); err == nil {
+		parsed.RawQuery = ""
+		parsed.Fragment = ""
+		return parsed.String()
+	}
+	before, _, _ := strings.Cut(raw, "?")
+	return before
+}
+
+// sanitizeURLError strips query strings from *url.Error so raw search terms are not logged downstream.
+func sanitizeURLError(err error) error {
+	var uerr *url.Error
+	if errors.As(err, &uerr) && strings.Contains(uerr.URL, "?") {
+		if top, ok := err.(*url.Error); ok {
+			sanitized := *top
+			sanitized.URL = stripURLQuery(sanitized.URL)
+			return &sanitized
+		}
+	}
+	return err
 }
 
 // HTTPClient uses an http.Client to connect to the Lodestone and retrieve data
@@ -126,7 +155,7 @@ func (hlp *HTTPClient) RequestContext(ctx context.Context, query string) (io.Rea
 				(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrThrottleSaturated)) {
 				return nil, HTTPError(lastStatusCode)
 			}
-			return nil, err
+			return nil, sanitizeURLError(err)
 		}
 
 		if response.StatusCode == http.StatusOK {
@@ -144,8 +173,21 @@ func (hlp *HTTPClient) RequestContext(ctx context.Context, query string) (io.Rea
 		}
 
 		// Linear jittered backoff: (try .. try+2) seconds scaled by status severity
-		wait := time.Second * time.Duration(retryMultiplier(response.StatusCode)*float64(try+rand.Intn(3)))
-		if deadline, ok := reqCtx.Deadline(); ok && time.Now().Add(wait).After(deadline) {
+		wait := time.Second * time.Duration(retryMultiplier(response.StatusCode)*float64(try+rand.IntN(3)))
+		now := time.Now()
+		retryAfterHeader := strings.TrimSpace(response.Header.Get("Retry-After"))
+		if response.StatusCode == http.StatusTooManyRequests ||
+			(response.StatusCode == http.StatusServiceUnavailable && retryAfterHeader != "") {
+			if ra := parseRetryAfter(retryAfterHeader, now); ra > wait {
+				wait = ra
+			}
+		}
+		if cr, ok := client.Transport.(interface{ CoolingDownUntil() time.Time }); ok {
+			if rem := time.Until(cr.CoolingDownUntil()); rem > wait {
+				wait = rem
+			}
+		}
+		if deadline, ok := reqCtx.Deadline(); ok && now.Add(wait+MinRequestBudget).After(deadline) {
 			cancel()
 			return nil, HTTPError(lastStatusCode)
 		}

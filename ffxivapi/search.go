@@ -91,7 +91,7 @@ func titleCase(s string) string {
 	words := strings.Fields(s)
 	for i, word := range words {
 		if len(word) > len(dataCenterPrefix) && strings.EqualFold(word[:len(dataCenterPrefix)], dataCenterPrefix) {
-			words[i] = dataCenterPrefix + upperFirst(word[len(dataCenterPrefix):])
+			words[i] = dataCenterPrefix + upperFirst(strings.ToLower(word[len(dataCenterPrefix):]))
 			continue
 		}
 		words[i] = upperFirst(strings.ToLower(word))
@@ -214,47 +214,78 @@ func (api *FFXIVAPI) SearchPage(characterName string, world string, page int) (*
 	return api.SearchPageContext(context.Background(), characterName, world, page)
 }
 
+func cloneSearchPageResult(r *SearchPageResult) *SearchPageResult {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if r.Results != nil {
+		cp.Results = make([]SearchResult, len(r.Results))
+		copy(cp.Results, r.Results)
+	}
+	return &cp
+}
+
 func (api *FFXIVAPI) fetchSingleSearchPage(ctx context.Context, lodestoneQuery string, originalQuery string, world string, page int) (*SearchPageResult, bool, error) {
 	query := buildQuery("/lodestone/character/", buildSearchParams(lodestoneQuery, world, page))
 	cacheKey := query + "|" + strings.ToLower(originalQuery)
 	if api.CacheTTL > 0 {
 		api.ensureCaches()
 		if cached, ok := api.searchCache.get(cacheKey); ok {
-			return cached.result, cached.hadRaw, nil
+			return cloneSearchPageResult(cached.result), cached.hadRaw, nil
 		}
 	}
 
-	doc, err := api.lodestone(ctx, query)
-	if err != nil {
-		return nil, false, fmt.Errorf("search page %d: %w", page, err)
-	}
+	entry, err := api.searchFlight.do(ctx, cacheKey, func(workCtx context.Context) (cachedSearchPage, error) {
+		if api.CacheTTL > 0 {
+			api.ensureCaches()
+			if cached, ok := api.searchCache.get(cacheKey); ok {
+				return cached, nil
+			}
+		}
 
-	if doc.Find("p.parts__zero").Length() > 0 {
-		res := &SearchPageResult{
-			Results:    []SearchResult{},
-			Page:       page,
-			TotalPages: 1,
+		doc, err := api.lodestone(workCtx, query)
+		if err != nil {
+			return cachedSearchPage{}, fmt.Errorf("search page %d: %w", page, err)
+		}
+
+		if doc.Find("p.parts__zero").Length() > 0 {
+			entry := cachedSearchPage{
+				result: &SearchPageResult{
+					Results:    []SearchResult{},
+					Page:       page,
+					TotalPages: 1,
+				},
+				hadRaw: false,
+			}
+			if api.CacheTTL > 0 {
+				api.searchCache.set(cacheKey, entry, api.CacheTTL)
+			}
+			return entry, nil
+		}
+
+		// A real results page always has either the "no results" marker or result entries
+		if doc.Find("a.entry__link").Length() == 0 {
+			return cachedSearchPage{}, fmt.Errorf("search page %d: %w", page, api.parseFailure(query, "no result entries or empty-result marker"))
+		}
+
+		entry := cachedSearchPage{
+			result: &SearchPageResult{
+				Results:    filterAndRankResults(parseCharacters(doc), originalQuery),
+				Page:       page,
+				TotalPages: parseTotalPages(doc),
+			},
+			hadRaw: true,
 		}
 		if api.CacheTTL > 0 {
-			api.searchCache.set(cacheKey, cachedSearchPage{result: res, hadRaw: false}, api.CacheTTL)
+			api.searchCache.set(cacheKey, entry, api.CacheTTL)
 		}
-		return res, false, nil
+		return entry, nil
+	})
+	if err != nil {
+		return nil, false, err
 	}
-
-	// A real results page always has either the "no results" marker or result entries
-	if doc.Find("a.entry__link").Length() == 0 {
-		return nil, false, fmt.Errorf("search page %d: %w", page, api.parseFailure(query, "no result entries or empty-result marker"))
-	}
-
-	res := &SearchPageResult{
-		Results:    filterAndRankResults(parseCharacters(doc), originalQuery),
-		Page:       page,
-		TotalPages: parseTotalPages(doc),
-	}
-	if api.CacheTTL > 0 {
-		api.searchCache.set(cacheKey, cachedSearchPage{result: res, hadRaw: true}, api.CacheTTL)
-	}
-	return res, true, nil
+	return cloneSearchPageResult(entry.result), entry.hadRaw, nil
 }
 
 // SearchPageContext fetches a single Lodestone search page while honoring context cancellation.
@@ -263,7 +294,8 @@ func (api *FFXIVAPI) fetchSingleSearchPage(ctx context.Context, lodestoneQuery s
 // characters behind reversed/substring noise across 10+ pages. If the quoted page 1 search finds
 // no matches (e.g. an interior last-name substring like "Shin kura"), it falls back to an unquoted
 // search with our positional name filter.
-// Queries with no usable words or more than two words, and pages beyond MaxSearchPages, return ErrInvalidQuery.
+// Invalid names/worlds, queries with no usable words or more than two words, and pages beyond
+// MaxSearchPages return ErrInvalidQuery.
 func (api *FFXIVAPI) SearchPageContext(ctx context.Context, characterName string, world string, page int) (*SearchPageResult, error) {
 	if page < 1 {
 		page = 1
@@ -273,16 +305,20 @@ func (api *FFXIVAPI) SearchPageContext(ctx context.Context, characterName string
 	}
 
 	cleanQuery := sanitizeQuery(characterName)
-	queryParts := strings.Fields(cleanQuery)
-	if len(queryParts) == 0 || len(queryParts) > 2 {
-		return nil, fmt.Errorf("%w: name must be one or two words, got %d", ErrInvalidQuery, len(queryParts))
+	if !IsValidSearchName(cleanQuery) {
+		return nil, fmt.Errorf("%w: invalid character name", ErrInvalidQuery)
 	}
+	normalizedWorld, ok := NormalizeWorld(world)
+	if !ok {
+		return nil, fmt.Errorf("%w: unrecognized world", ErrInvalidQuery)
+	}
+	queryParts := strings.Fields(cleanQuery)
 
 	if len(queryParts) == 2 {
 		quoted := `"` + cleanQuery + `"`
 		// Check page 1 first (0ms cache hit on subsequent pages) to decide quoted vs unquoted mode
 		// consistently across pages without double-fetching or returning mismatched page 2 results.
-		p1Res, p1HadRaw, err := api.fetchSingleSearchPage(ctx, quoted, cleanQuery, world, 1)
+		p1Res, p1HadRaw, err := api.fetchSingleSearchPage(ctx, quoted, cleanQuery, normalizedWorld, 1)
 		if err != nil {
 			return nil, err
 		}
@@ -298,7 +334,7 @@ func (api *FFXIVAPI) SearchPageContext(ctx context.Context, characterName string
 					TotalPages: p1Res.TotalPages,
 				}, nil
 			}
-			res, _, err := api.fetchSingleSearchPage(ctx, quoted, cleanQuery, world, page)
+			res, _, err := api.fetchSingleSearchPage(ctx, quoted, cleanQuery, normalizedWorld, page)
 			if err != nil {
 				return nil, err
 			}
@@ -306,7 +342,7 @@ func (api *FFXIVAPI) SearchPageContext(ctx context.Context, characterName string
 		}
 	}
 
-	res, _, err := api.fetchSingleSearchPage(ctx, cleanQuery, cleanQuery, world, page)
+	res, _, err := api.fetchSingleSearchPage(ctx, cleanQuery, cleanQuery, normalizedWorld, page)
 	if err != nil {
 		return nil, err
 	}

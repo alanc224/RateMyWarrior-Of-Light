@@ -25,8 +25,8 @@ export const queryKeys = {
   search: (world: string, query: string, page: number) =>
     ['search', world.toLowerCase(), query.toLowerCase(), page] as const,
   character: (id: string) => ['character', id] as const,
-  reviews: (id: string, signedIn?: boolean) =>
-    signedIn === undefined ? (['reviews', id] as const) : (['reviews', id, signedIn] as const),
-  userReviews: () => ['userReviews'] as const,
-  adminStats: () => ['adminStats'] as const,
+  reviews: (characterId: string, userId?: string | null) =>
+    ['reviews', characterId, userId ?? 'anon'] as const,
+  userReviews: (userId: string) => ['userReviews', userId] as const,
+  adminStats: (userId: string) => ['adminStats', userId] as const,
 };

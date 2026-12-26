@@ -6,6 +6,7 @@ import { fetchUserReviews, deleteReview } from '../../services/api';
 import type { ApiReview, PaginatedUserReviewsResponse } from '../../services/api';
 import { useApiToken } from '../../hooks/useApiToken';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
+import { formatDate } from '../../utils/date';
 import { logger } from '../../utils/logger';
 import { queryKeys } from '../../queryClient';
 import type { RatingPageState } from '../../types/navigation';
@@ -15,27 +16,18 @@ import './UserProfilePage.css';
 
 const USER_REVIEWS_PAGE_SIZE = 20;
 
-const formatDate = (iso: string | null | undefined): string =>
-  iso
-    ? new Date(iso).toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      })
-    : 'N/A';
-
 export default function UserProfilePage() {
   useDocumentTitle('My Profile');
 
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { user } = useUser();
-  const { getApiToken, requireApiToken } = useApiToken();
+  const { userId, getApiToken, requireApiToken } = useApiToken();
   const { openUserProfile } = useClerk();
 
   const [reviewToDelete, setReviewToDelete] = useState<ApiReview | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [dismissedQueryError, setDismissedQueryError] = useState(false);
+  const [dismissedErrorAt, setDismissedErrorAt] = useState<number | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -48,7 +40,8 @@ export default function UserProfilePage() {
     ReturnType<typeof queryKeys.userReviews>,
     string | null
   >({
-    queryKey: queryKeys.userReviews(),
+    queryKey: queryKeys.userReviews(userId ?? ''),
+    enabled: Boolean(userId),
     initialPageParam: null,
     getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.nextCursor : undefined),
     queryFn: async ({ pageParam, signal }) => {
@@ -70,8 +63,10 @@ export default function UserProfilePage() {
   );
   const totalCount = reviewsQuery.data?.pages[0]?.totalCount ?? reviews.length;
   const loading = reviewsQuery.isPending;
+  const isQueryErrorDismissed =
+    dismissedErrorAt !== null && dismissedErrorAt === reviewsQuery.errorUpdatedAt;
   const error =
-    !dismissedQueryError && reviewsQuery.isError
+    !isQueryErrorDismissed && reviewsQuery.isError
       ? reviewsQuery.error instanceof Error
         ? reviewsQuery.error.message
         : 'Failed to load your reviews.'
@@ -110,9 +105,10 @@ export default function UserProfilePage() {
       const token = await requireApiToken();
       await deleteReview(review.id, token);
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.userReviews() }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.reviews(review.character_id) }),
+        queryClient.invalidateQueries({ queryKey: ['userReviews'] }),
+        queryClient.invalidateQueries({ queryKey: ['reviews', review.character_id] }),
         queryClient.invalidateQueries({ queryKey: ['search'] }),
+        queryClient.invalidateQueries({ queryKey: ['adminStats'] }),
       ]);
       setFeedbackBanner({ type: 'success', text: 'Your review has been deleted.' });
     } catch (err) {
@@ -146,7 +142,8 @@ export default function UserProfilePage() {
 
       <div>
         <h2 className="activity-heading">
-          My Posted Reviews{loading || reviewsQuery.isError ? '' : ` (${totalCount})`}
+          My Posted Reviews
+          {loading || (reviewsQuery.isError && reviews.length === 0) ? '' : ` (${totalCount})`}
         </h2>
 
         {feedbackBanner && (
@@ -161,7 +158,7 @@ export default function UserProfilePage() {
           <FeedbackBanner
             type="error"
             text={error}
-            onDismiss={() => setDismissedQueryError(true)}
+            onDismiss={() => setDismissedErrorAt(reviewsQuery.errorUpdatedAt)}
           />
         )}
 
@@ -169,7 +166,21 @@ export default function UserProfilePage() {
           <p className="muted-text" role="status">
             Loading Reviews...
           </p>
-        ) : reviewsQuery.isError ? null : reviews.length === 0 ? (
+        ) : reviews.length === 0 && reviewsQuery.isError ? (
+          <div className="profile-retry">
+            <button
+              type="button"
+              className="primary-btn"
+              disabled={reviewsQuery.isFetching}
+              onClick={() => {
+                setDismissedErrorAt(null);
+                void reviewsQuery.refetch();
+              }}
+            >
+              {reviewsQuery.isFetching ? 'Retrying...' : 'Retry'}
+            </button>
+          </div>
+        ) : reviews.length === 0 ? (
           <p className="muted-text empty-state-text">You haven't left a review.</p>
         ) : (
           <>
@@ -245,6 +256,7 @@ export default function UserProfilePage() {
                   className="primary-btn"
                   disabled={reviewsQuery.isFetchingNextPage}
                   onClick={() => {
+                    setDismissedErrorAt(null);
                     void reviewsQuery.fetchNextPage();
                   }}
                 >

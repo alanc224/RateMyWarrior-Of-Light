@@ -1,12 +1,13 @@
 import type { ModReport } from '../../services/api';
+import { formatDate } from '../../utils/date';
 
 interface ReportsTableProps {
   reports: ModReport[];
-  busyReportIds: Set<string>;
+  busyReviewIds: Set<string>;
   onAction: (report: ModReport, action: 'keep' | 'delete') => void;
 }
 
-export default function ReportsTable({ reports, busyReportIds, onAction }: ReportsTableProps) {
+export default function ReportsTable({ reports, busyReviewIds, onAction }: ReportsTableProps) {
   return (
     <div className="mod-queue-container">
       <h3>Pending Content Reports</h3>
@@ -26,7 +27,8 @@ export default function ReportsTable({ reports, busyReportIds, onAction }: Repor
           </thead>
           <tbody>
             {reports.map((report) => {
-              const isBusy = busyReportIds.has(report._id);
+              const isBusy = busyReviewIds.has(report.reviewId);
+              const reportedDate = formatDate(report.timestamp);
               return (
                 <tr key={report._id}>
                   <td>
@@ -36,6 +38,9 @@ export default function ReportsTable({ reports, busyReportIds, onAction }: Repor
                     <div className="report-reporter-subtext">
                       Reported by: {report.reporterUsername}
                     </div>
+                    {reportedDate !== 'N/A' && (
+                      <div className="report-reporter-subtext">{reportedDate}</div>
+                    )}
                   </td>
                   <td>
                     <strong>{report.characterName}</strong>

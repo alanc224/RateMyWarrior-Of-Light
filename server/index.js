@@ -12,10 +12,11 @@ const reportRoutes = require('./routes/reportRoutes');
 const modRoutes = require('./routes/modRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 const { requireRole } = require('./middleware/auth');
-const { apiLimiter, getRateLimitStoreMode } = require('./middleware/rateLimits');
+const { apiLimiter, webhookLimiter, getRateLimitStoreMode } = require('./middleware/rateLimits');
 const { startProxyKeepAlive } = require('./services/proxy');
 const { flushStats, startStatsFlusher } = require('./services/searchCache');
 const { startCharacterPruner } = require('./services/characters');
+const { drainBackgroundSweeps } = require('./services/reviews');
 const { logger, requestLogger } = require('./utils/logger');
 
 function parseTrustProxy(raw) {
@@ -52,10 +53,13 @@ app.use((req, res, next) => {
 
 app.use(requestLogger);
 
+const allowedOrigin =
+    typeof process.env.ENVIRONMENT === 'string' ? process.env.ENVIRONMENT.trim().replace(/\/+$/, '') : '';
+
 // Only the front-end origin may call this API from a browser
 app.use(
     cors({
-        origin: [process.env.ENVIRONMENT].filter(Boolean),
+        origin: allowedOrigin ? [allowedOrigin] : [],
         credentials: true,
         allowedHeaders: ['Content-Type', 'Authorization']
     })
@@ -66,12 +70,12 @@ app.get('/health', (req, res) => {
 });
 
 // Webhook must be mounted before express.json() so svix can verify the raw request body
-app.use('/api/webhooks/clerk', clerkWebhookRoute);
+app.use('/api/webhooks/clerk', webhookLimiter, clerkWebhookRoute);
 
 // Rate-limit flooded IPs before JSON parsing and JWT verification
 app.use('/api', apiLimiter);
 app.use(express.json({ limit: '32kb' }));
-app.use(clerkMiddleware());
+app.use(clerkMiddleware(allowedOrigin ? { authorizedParties: [allowedOrigin] } : {}));
 
 app.use('/api/characters', characterRoutes);
 app.use('/api/players', playerRoutes);
@@ -119,7 +123,7 @@ function validateEnv(env = process.env) {
 
     const missingRequired = required.filter((k) => !env[k]);
     if (missingRequired.length > 0) {
-        console.error(`Missing required environment variables: ${missingRequired.join(', ')}`);
+        logger.error('missing_required_env', { vars: missingRequired });
         process.exit(1);
     }
 
@@ -131,23 +135,21 @@ function validateEnv(env = process.env) {
             'EXTERNAL_API_KEY'
         ].filter((k) => !env[k]);
         if (missingRecommended.length > 0) {
-            console.warn(`Optional/recommended environment variables not set: ${missingRecommended.join(', ')}`);
+            logger.warn('missing_recommended_env', { vars: missingRecommended });
         }
     }
 
     if (isProd && String(env.CLERK_SECRET_KEY || '').startsWith('sk_test_')) {
-        console.warn('WARNING: CLERK_SECRET_KEY is a test key (sk_test_) while NODE_ENV=production.');
+        logger.warn('clerk_test_key_in_production');
     }
 
     const trustProxy = parseTrustProxy(env.TRUST_PROXY);
     if (trustProxy === true) {
-        console.warn(
-            'WARNING: TRUST_PROXY=true trusts every X-Forwarded-For hop and allows IP spoofing. Set an explicit hop count (e.g. TRUST_PROXY=1) instead.'
-        );
+        logger.warn('trust_proxy_permissive', {
+            detail: 'TRUST_PROXY=true trusts every X-Forwarded-For hop; set an explicit hop count (e.g. 1).'
+        });
     } else if (isProd && (env.TRUST_PROXY === undefined || String(env.TRUST_PROXY).trim() === '')) {
-        console.warn(
-            'TRUST_PROXY is unset in production; defaulting to 1 hop. Set TRUST_PROXY explicitly to match your reverse proxy.'
-        );
+        logger.warn('trust_proxy_unset_in_production', { defaultHops: 1 });
     }
 }
 
@@ -178,19 +180,20 @@ async function start() {
     const shutdown = (signal) => {
         if (shuttingDown) return;
         shuttingDown = true;
-        console.log(`Received ${signal}, shutting down...`);
+        logger.info('shutdown_started', { signal });
         clearInterval(keepAliveTimer);
         clearInterval(statsTimer);
         stopPruner();
 
         const forceExit = setTimeout(() => {
-            console.error('Forced exit after shutdown timeout');
+            logger.error('shutdown_forced_timeout');
             process.exit(1);
         }, SHUTDOWN_FORCE_EXIT_MS);
         if (typeof forceExit.unref === 'function') forceExit.unref();
 
         server.close(async () => {
             await flushStats();
+            await drainBackgroundSweeps().catch(() => {});
             await mongoose.disconnect().catch(() => {});
             clearTimeout(forceExit);
             process.exit(0);

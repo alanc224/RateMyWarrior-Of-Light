@@ -20,9 +20,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-// Only same-origin absolute paths are accepted as redirect targets
+// Only same-origin absolute paths are accepted as redirect targets (reject "//" and "/\")
 export function isSafeRedirectPath(value: unknown): value is string {
-  return typeof value === 'string' && value.startsWith('/') && !value.startsWith('//');
+  return typeof value === 'string' && /^\/(?![/\\])/.test(value);
 }
 
 export function readHomeState(state: unknown): HomeLocationState {

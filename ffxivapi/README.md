@@ -6,22 +6,24 @@ Lightweight Go HTTP proxy that scrapes FFXIV Lodestone character search pages an
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| `GET` / `HEAD` | `/` | Public | Health check (`OK`) |
+| `GET` / `HEAD` | `/` | Public | Liveness probe (always returns `200 OK` so platform health checks never restart the container during Lodestone cooldowns; logged at `debug`) |
+| `GET` / `HEAD` | `/status` | `X-Api-Key` | Throttle readiness check (`200 OK`, or `503 Service Unavailable` with `Retry-After` and `RATE LIMITED` during a Lodestone cooldown) |
 | `GET` | `/character/search?name=<q>&world=<w>&page=<1..20>` | `X-Api-Key` | Single-page Lodestone search with positional name filtering and relevance ranking |
-| `GET` | `/character/{id}` | `X-Api-Key` | Character profile parsed from Lodestone (including dynamic job-tooltip parsing) |
+| `GET` | `/character/{id}` (optional `?summary=1` / `?summary=true`) | `X-Api-Key` | Character profile parsed from Lodestone (including dynamic job-tooltip parsing). With `?summary=1`, returns lightweight identity fields (`ID`, `Name`, `World`, `Avatar`, `ParsedAt`) while sharing the unified character cache entry |
 
 ## Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `PORT` | `8080` | Listen port |
-| `FFXIVAPI_KEY` | *(required)* | Shared API key required via `X-Api-Key` header on all endpoints except `/`. Server refuses to start if unset unless `FFXIVAPI_ALLOW_ANONYMOUS=true`. |
+| `FFXIVAPI_KEY` | *(required)* | Shared API key required via `X-Api-Key` header on all endpoints except `/`. Server refuses to start if unset or whitespace-only unless `FFXIVAPI_ALLOW_ANONYMOUS=true`. |
 | `FFXIVAPI_ALLOW_ANONYMOUS` | `false` | Set to `true` to allow running without `FFXIVAPI_KEY` (local development only) |
 | `FFXIVAPI_REGION` | `eu` | Lodestone region (`na`, `eu`, `jp`, `de`, `fr`) |
 | `FFXIVAPI_SERVER` | *(derived)* | Explicit Lodestone base URL override (`http://` or `https://`) |
 | `FFXIVAPI_MIN_INTERVAL_MS` | `250` | Minimum delay between outgoing Lodestone requests |
-| `FFXIVAPI_NOCACHE` | `false` | Set to `true` to disable the 15-minute gzip-compressed in-memory response cache |
+| `FFXIVAPI_NOCACHE` | `false` | Set to `true` to disable the 15-minute in-memory parsed-result LRU cache (up to 1,000 entries per cache for characters and search pages; concurrent cache misses are still coalesced via singleflight) |
 | `FFXIVAPI_LOGLVL` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
+| `FFXIVAPI_LOGFMT` | `json` | Log output format (`json` or `text`) |
 
 ## Local Development
 

@@ -42,12 +42,12 @@ async function main() {
         });
         updated++;
         if (ops.length >= BATCH_SIZE) {
-            if (!DRY_RUN) await Character.bulkWrite(ops, { ordered: false });
+            if (!DRY_RUN) await Character.bulkWrite(ops, { ordered: false, timestamps: false });
             ops = [];
         }
     }
     if (ops.length > 0 && !DRY_RUN) {
-        await Character.bulkWrite(ops, { ordered: false });
+        await Character.bulkWrite(ops, { ordered: false, timestamps: false });
     }
 
     console.log(`${DRY_RUN ? '[dry run] Would backfill' : 'Backfilled'} ${updated} character(s).`);

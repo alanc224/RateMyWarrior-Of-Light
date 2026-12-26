@@ -1,8 +1,11 @@
 // Helpers for talking to the ffxivapi scraper proxy using Node's native fetch
+const { logger } = require('../utils/logger');
+
 const HEALTH_CACHE_MS = 10 * 60 * 1000;
 
 let cachedProxyStatus = 'ONLINE';
 let lastHealthCheckAt = 0;
+let inFlightHealthCheck = null;
 
 class ProxyHttpError extends Error {
     constructor(message, status) {
@@ -60,7 +63,7 @@ async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
     }
 }
 
-async function probeProxyHealth(timeoutMs = 5000) {
+async function runHealthProbe(timeoutMs) {
     const url = proxyBaseUrl();
     if (!url) {
         cachedProxyStatus = 'OFFLINE';
@@ -69,7 +72,16 @@ async function probeProxyHealth(timeoutMs = 5000) {
     }
 
     try {
-        const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+        // Prefer the authenticated /status endpoint (reports Lodestone 429 cooldown without
+        // breaking Render's unauthenticated GET / liveness probe). Fall back to / on 404 for older builds.
+        let response = await fetch(`${url}/status`, {
+            headers: proxyHeaders(),
+            signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (response.status === 404) {
+            await discardBody(response);
+            response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+        }
         await discardBody(response);
         if (response.status === 200) {
             cachedProxyStatus = 'ONLINE';
@@ -79,11 +91,20 @@ async function probeProxyHealth(timeoutMs = 5000) {
             cachedProxyStatus = 'DEGRADED';
         }
     } catch (error) {
-        console.error(`Proxy health check: ${error.message}`);
+        logger.error('proxy_health_check_failed', { error: error.message });
         cachedProxyStatus = 'OFFLINE';
     }
     lastHealthCheckAt = Date.now();
     return cachedProxyStatus;
+}
+
+async function probeProxyHealth(timeoutMs = 5000) {
+    if (!inFlightHealthCheck) {
+        inFlightHealthCheck = runHealthProbe(timeoutMs).finally(() => {
+            inFlightHealthCheck = null;
+        });
+    }
+    return inFlightHealthCheck;
 }
 
 async function checkProxyHealth() {
@@ -110,6 +131,7 @@ module.exports = {
     proxyHeaders,
     fetchProxyJson,
     ProxyHttpError,
+    probeProxyHealth,
     checkProxyHealth,
     startProxyKeepAlive
 };

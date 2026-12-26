@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo, useCallback } from 'react';
+import { useState, useRef, useMemo, useCallback, useEffect } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useClerk } from '@clerk/clerk-react';
 import {
@@ -13,9 +13,10 @@ import Modal from '../../components/Modal/Modal';
 import FeedbackBanner from '../../components/FeedbackBanner/FeedbackBanner';
 import CharacterSummaryCard from './CharacterSummaryCard';
 import ReportReviewModal from './ReportReviewModal';
-import { allWorlds } from '../../data/worlds';
+import { findWorldByName } from '../../data/worlds';
 import { isValidCharacterId, normalizeCharacter } from '../../utils/character';
 import type { CharacterSummary } from '../../utils/character';
+import { formatDate } from '../../utils/date';
 import {
   fetchCharacter,
   syncCharacter,
@@ -23,7 +24,7 @@ import {
   deleteReview,
   submitReport,
 } from '../../services/api';
-import type { ApiReview, PaginatedCharacterReviewsResponse } from '../../services/api';
+import type { ApiReview } from '../../services/api';
 import { useApiToken } from '../../hooks/useApiToken';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
 import { logger } from '../../utils/logger';
@@ -48,14 +49,13 @@ const EMPTY_STATS: CharacterReviewStats = {
   recommendPercent: 0,
 };
 
-const formatDate = (iso: string | null | undefined): string =>
-  iso
-    ? new Date(iso).toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      })
-    : 'N/A';
+interface CachedCharacterReviewsPage {
+  reviews: ReviewItem[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  stats?: CharacterReviewStats;
+  hasOwnReview?: boolean;
+}
 
 const toReviewItem = (r: ApiReview): ReviewItem => ({
   id: r.id,
@@ -84,7 +84,7 @@ function CharacterDetailPage({ id }: { id: string }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { openSignIn } = useClerk();
-  const { isSignedIn, isLoaded, getApiToken, requireApiToken } = useApiToken();
+  const { userId, isSignedIn, isLoaded, getApiToken, requireApiToken } = useApiToken();
   const currentPath = `${location.pathname}${location.search}`;
 
   // Router state is only trusted when it belongs to the character in the URL
@@ -93,6 +93,7 @@ function CharacterDetailPage({ id }: { id: string }) {
     const fromState = normalizeCharacter(location.state);
     return fromState && fromState.id === id ? fromState : null;
   });
+  const [initialDataUpdatedAt] = useState(() => (initialCharacter?.portrait ? Date.now() : 0));
 
   const [reviewToDelete, setReviewToDelete] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -100,7 +101,7 @@ function CharacterDetailPage({ id }: { id: string }) {
   const [reportReason, setReportReason] = useState('');
   const [reportError, setReportError] = useState<string | null>(null);
   const [isReporting, setIsReporting] = useState(false);
-  const [dismissedReviewsError, setDismissedReviewsError] = useState(false);
+  const [dismissedErrorAt, setDismissedErrorAt] = useState<number | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -110,26 +111,46 @@ function CharacterDetailPage({ id }: { id: string }) {
     queryKey: queryKeys.character(id),
     enabled: validId && (Boolean(initialCharacter) || isLoaded),
     initialData: initialCharacter ?? undefined,
-    initialDataUpdatedAt: initialCharacter ? Date.now() : undefined,
-    staleTime: 5 * 60 * 1000,
+    initialDataUpdatedAt: initialCharacter ? initialDataUpdatedAt : undefined,
+    staleTime: (query) => (query.state.data ? 5 * 60 * 1000 : 0),
     queryFn: async ({ signal }) => {
       const stored = await fetchCharacter(id, signal);
       if (stored) return stored;
       if (isSignedIn) {
         const token = await getApiToken();
-        if (token && !signal.aborted) {
-          return syncCharacter(id, token, signal);
+        if (signal.aborted) return null;
+        if (!token) {
+          throw new Error('Your session expired. Please sign in again.');
         }
+        return syncCharacter(id, token, signal);
       }
       return null;
     },
   });
 
-  const reviewsQueryKey = queryKeys.reviews(id, Boolean(isSignedIn));
+  // Immediately sync/load a missing character once the user signs in after seeing "Sign in to add"
+  const {
+    data: characterData,
+    isFetching: isCharacterFetching,
+    refetch: refetchCharacter,
+  } = characterQuery;
+  const syncedOnSignInRef = useRef(false);
+  useEffect(() => {
+    if (!isSignedIn) {
+      syncedOnSignInRef.current = false;
+      return;
+    }
+    if (validId && characterData === null && !isCharacterFetching && !syncedOnSignInRef.current) {
+      syncedOnSignInRef.current = true;
+      void refetchCharacter();
+    }
+  }, [validId, isSignedIn, characterData, isCharacterFetching, refetchCharacter]);
+
+  const reviewsQueryKey = queryKeys.reviews(id, userId);
   const reviewsQuery = useInfiniteQuery<
-    PaginatedCharacterReviewsResponse,
+    CachedCharacterReviewsPage,
     Error,
-    InfiniteData<PaginatedCharacterReviewsResponse>,
+    InfiniteData<CachedCharacterReviewsPage>,
     ReturnType<typeof queryKeys.reviews>,
     string | null
   >({
@@ -138,13 +159,23 @@ function CharacterDetailPage({ id }: { id: string }) {
     initialPageParam: null,
     getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.nextCursor : undefined),
     queryFn: async ({ pageParam, signal }) => {
-      const token = isSignedIn ? await getApiToken() : null;
-      return fetchCharacterReviews(id, {
+      let token: string | null = null;
+      if (isSignedIn) {
+        token = await getApiToken();
+        if (!token) {
+          throw new Error('Your session expired. Please sign in again.');
+        }
+      }
+      const data = await fetchCharacterReviews(id, {
         token,
         cursor: pageParam,
         limit: REVIEWS_PAGE_SIZE,
         signal,
       });
+      return {
+        ...data,
+        reviews: data.reviews.map(toReviewItem),
+      };
     },
   });
 
@@ -161,9 +192,11 @@ function CharacterDetailPage({ id }: { id: string }) {
       (loading ? 'Loading character' : loadError ? 'Character unavailable' : 'Character not found')
   );
 
+  // Pages already store stable ReviewItem references, so voting on one review preserves
+  // object identity for every other review and keeps React.memo(Review) effective
   const reviews = useMemo<ReviewItem[]>(() => {
     const pages = reviewsQuery.data?.pages ?? [];
-    return pages.flatMap((page) => page.reviews.map(toReviewItem));
+    return pages.flatMap((page) => page.reviews);
   }, [reviewsQuery.data]);
 
   const firstPage = reviewsQuery.data?.pages[0];
@@ -200,22 +233,26 @@ function CharacterDetailPage({ id }: { id: string }) {
   );
 
   const handleVoteChange = useCallback(
-    (reviewId: string, vote: ReviewVoteState) => {
-      queryClient.setQueryData<InfiniteData<PaginatedCharacterReviewsResponse>>(
-        latestRef.current.reviewsQueryKey,
-        (prev) => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            pages: prev.pages.map((page) => ({
+    (reviewId: string, vote: ReviewVoteState, voteUserId?: string | null) => {
+      const targetKey =
+        voteUserId !== undefined
+          ? queryKeys.reviews(id, voteUserId)
+          : latestRef.current.reviewsQueryKey;
+      queryClient.setQueryData<InfiniteData<CachedCharacterReviewsPage>>(targetKey, (prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          pages: prev.pages.map((page) => {
+            if (!page.reviews.some((r) => r.id === reviewId)) return page;
+            return {
               ...page,
               reviews: page.reviews.map((r) => (r.id === reviewId ? { ...r, ...vote } : r)),
-            })),
-          };
-        }
-      );
+            };
+          }),
+        };
+      });
     },
-    [queryClient]
+    [id, queryClient]
   );
 
   if (loading) {
@@ -234,11 +271,12 @@ function CharacterDetailPage({ id }: { id: string }) {
           <button
             type="button"
             className="primary-btn"
+            disabled={characterQuery.isFetching}
             onClick={() => {
               void characterQuery.refetch();
             }}
           >
-            Retry
+            {characterQuery.isFetching ? 'Retrying...' : 'Retry'}
           </button>
         </div>
       </main>
@@ -279,7 +317,7 @@ function CharacterDetailPage({ id }: { id: string }) {
 
   const openFFLogs = () => {
     const cleanWorld = character.server.split(' ')[0].trim();
-    const worldData = allWorlds.find((w) => w.name.toLowerCase() === cleanWorld.toLowerCase());
+    const worldData = findWorldByName(cleanWorld);
     if (!worldData) {
       setFeedbackBanner({
         type: 'error',
@@ -307,9 +345,10 @@ function CharacterDetailPage({ id }: { id: string }) {
       const token = await requireApiToken();
       await deleteReview(reviewId, token);
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.reviews(character.id) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.userReviews() }),
+        queryClient.invalidateQueries({ queryKey: ['reviews', character.id] }),
+        queryClient.invalidateQueries({ queryKey: ['userReviews'] }),
         queryClient.invalidateQueries({ queryKey: ['search'] }),
+        queryClient.invalidateQueries({ queryKey: ['adminStats'] }),
       ]);
       setFeedbackBanner({ type: 'success', text: 'Your review has been deleted.' });
     } catch (error) {
@@ -357,8 +396,10 @@ function CharacterDetailPage({ id }: { id: string }) {
     navigate(`/rating/${encodeURIComponent(character.id)}`, { state });
   };
 
+  const isReviewsErrorDismissed =
+    dismissedErrorAt !== null && dismissedErrorAt === reviewsQuery.errorUpdatedAt;
   const reviewsErrorMessage =
-    !dismissedReviewsError && reviewsQuery.isError
+    !isReviewsErrorDismissed && reviewsQuery.isError
       ? reviewsQuery.error instanceof Error
         ? reviewsQuery.error.message
         : 'Could not load reviews right now.'
@@ -392,11 +433,27 @@ function CharacterDetailPage({ id }: { id: string }) {
           <FeedbackBanner
             type="error"
             text={reviewsErrorMessage}
-            onDismiss={() => setDismissedReviewsError(true)}
+            onDismiss={() => setDismissedErrorAt(reviewsQuery.errorUpdatedAt)}
           />
         )}
 
         <div className="reviews-container">
+          {reviewsQuery.isError && reviews.length === 0 && (
+            <div className="load-more-ratings-btn">
+              <button
+                type="button"
+                className="primary-btn"
+                disabled={reviewsQuery.isFetching}
+                onClick={() => {
+                  setDismissedErrorAt(null);
+                  void reviewsQuery.refetch();
+                }}
+              >
+                {reviewsQuery.isFetching ? 'Retrying...' : 'Retry'}
+              </button>
+            </div>
+          )}
+
           {reviews.map((review) => (
             <Review
               key={review.id}
@@ -414,7 +471,7 @@ function CharacterDetailPage({ id }: { id: string }) {
                 className="primary-btn"
                 disabled={reviewsQuery.isFetchingNextPage}
                 onClick={() => {
-                  setDismissedReviewsError(false);
+                  setDismissedErrorAt(null);
                   void reviewsQuery.fetchNextPage();
                 }}
               >
