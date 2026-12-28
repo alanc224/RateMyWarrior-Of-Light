@@ -1,7 +1,13 @@
 const express = require('express');
-const { searchLimiter, worldlessSearchLimiter } = require('../middleware/rateLimits');
+const {
+    searchLimiter,
+    lodestoneSearchMissLimiter,
+    worldlessSearchLimiter,
+    globalLodestoneMissLimiter,
+    runLimiter
+} = require('../middleware/rateLimits');
 const { fetchProxyJson, ProxyHttpError } = require('../services/proxy');
-const { upsertSearchCharacters, findStoredExactCharacter } = require('../services/characters');
+const { upsertSearchCharacters, findStoredExactCharacter, searchStoredCharacters } = require('../services/characters');
 const { isValidSearchName, normalizeValidWorld } = require('../utils/validation');
 const { logger } = require('../utils/logger');
 const {
@@ -99,16 +105,25 @@ async function findExactStoredResult(characterName, worldName, page) {
     if (!stored) return null;
     return {
         results: [
-            { ID: stored._id, Name: stored.name, World: stored.server || worldName, Avatar: stored.portrait || '' }
+            {
+                ID: stored._id,
+                Name: stored.name,
+                World: stored.server || worldName,
+                Avatar: stored.portrait || '',
+                ...(stored.updatedAt ? { updatedAt: stored.updatedAt } : {})
+            }
         ],
         page: 1,
         totalPages: 1,
-        paginated: true
+        paginated: true,
+        source: 'local',
+        exactMatch: true
     };
 }
 
-// Character search (scraped from the Lodestone one page at a time by the proxy)
-router.get('/', searchLimiter, worldlessSearchLimiter, async (req, res) => {
+// Character search. Supports ?source=local (instant DB + cache only, zero Lodestone requests),
+// ?source=lodestone (explicit Lodestone search with 12h cache), or default auto mode.
+router.get('/', searchLimiter, async (req, res) => {
     const characterName = typeof req.query.name === 'string' ? req.query.name.trim() : '';
     const rawWorld = typeof req.query.world === 'string' ? req.query.world.trim() : '';
 
@@ -136,23 +151,53 @@ router.get('/', searchLimiter, worldlessSearchLimiter, async (req, res) => {
         }
     }
 
+    const rawSource = typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : 'auto';
+    const source = rawSource === 'local' || rawSource === 'lodestone' ? rawSource : 'auto';
+
     const cacheKey = makeSearchCacheKey(worldName, characterName, page);
     const cached = getCachedSearch(cacheKey);
     if (cached) {
         recordSearchStat(true);
-        return res.json(cached);
+        return res.json({ ...cached, source: 'lodestone' });
     }
 
-    const storedExact = await findExactStoredResult(characterName, worldName, page);
-    if (storedExact) {
-        recordSearchStat(true);
-        return res.json(storedExact);
+    if (source !== 'lodestone') {
+        const storedExact = await findExactStoredResult(characterName, worldName, page);
+        if (storedExact) {
+            recordSearchStat(true);
+            return res.json(storedExact);
+        }
     }
 
     const storedPage = await getStoredSearch(cacheKey);
     if (storedPage) {
         recordSearchStat(true);
-        return res.json(storedPage);
+        return res.json({ ...storedPage, source: 'lodestone' });
+    }
+
+    if (source === 'local') {
+        const localResults = await searchStoredCharacters(characterName, worldName, page);
+        if (localResults && localResults.results.length > 0) {
+            recordSearchStat(true);
+            return res.json(localResults);
+        }
+        return res.json({
+            results: [],
+            page,
+            totalPages: 1,
+            paginated: true,
+            source: 'local'
+        });
+    }
+
+    // If page 1 is already known to have fewer pages than requested, short-circuit with 0 Lodestone calls
+    if (page > 1) {
+        const p1Key = makeSearchCacheKey(worldName, characterName, 1);
+        const p1 = getCachedSearch(p1Key) || (await getStoredSearch(p1Key));
+        if (p1 && page > p1.totalPages) {
+            recordSearchStat(true);
+            return res.json({ results: [], page, totalPages: p1.totalPages, paginated: true, source: 'lodestone' });
+        }
     }
 
     const recentFailure = getFailedSearch(cacheKey);
@@ -164,6 +209,11 @@ router.get('/', searchLimiter, worldlessSearchLimiter, async (req, res) => {
         let pending = inFlightSearches.get(cacheKey);
         const wasCoalesced = Boolean(pending);
         if (!pending) {
+            // Only charge Lodestone-miss limiters when an actual upstream request is about to be sent
+            for (const limiter of [lodestoneSearchMissLimiter, worldlessSearchLimiter, globalLodestoneMissLimiter]) {
+                const allowed = await runLimiter(limiter, req, res);
+                if (!allowed) return;
+            }
             pending = fetchSearchResults(cacheKey, characterName, worldName, page)
                 .catch((error) => {
                     setFailedSearch(cacheKey, { status: error.status, message: error.message, code: error.code });
@@ -174,7 +224,7 @@ router.get('/', searchLimiter, worldlessSearchLimiter, async (req, res) => {
         }
         const payload = await pending;
         recordSearchStat(wasCoalesced);
-        res.json(payload);
+        res.json({ ...payload, source: 'lodestone' });
     } catch (error) {
         logger.error('proxy_search_failed', {
             status: error.status || 0,

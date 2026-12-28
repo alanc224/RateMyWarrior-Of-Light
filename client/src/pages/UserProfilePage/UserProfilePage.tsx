@@ -107,7 +107,7 @@ export default function UserProfilePage() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['userReviews'] }),
         queryClient.invalidateQueries({ queryKey: ['reviews', review.character_id] }),
-        queryClient.invalidateQueries({ queryKey: ['search'] }),
+        queryClient.invalidateQueries({ queryKey: ['bulkRatings'] }),
         queryClient.invalidateQueries({ queryKey: ['adminStats'] }),
       ]);
       setFeedbackBanner({ type: 'success', text: 'Your review has been deleted.' });

@@ -154,6 +154,14 @@ describe('fetchAdminStats runtime validation', () => {
     await expect(fetchAdminStats('token')).resolves.toEqual(valid);
 
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ...valid, apiGateStatus: 'BLOCKED' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    await expect(fetchAdminStats('token')).resolves.toEqual({ ...valid, apiGateStatus: 'BLOCKED' });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({ ...valid, apiGateStatus: 'UNKNOWN' }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },

@@ -4,6 +4,7 @@ export interface PlayerInfo {
   characterName: string;
   serverName: string;
   portrait?: string;
+  updatedAt?: string;
 
   // Attributes from our end
   rating?: number;

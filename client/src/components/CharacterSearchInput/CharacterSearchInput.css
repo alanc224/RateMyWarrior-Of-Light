@@ -18,6 +18,16 @@
   text-align: left;
 }
 
+.char-search__hint {
+  padding: 0.4rem 0.85rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--color-text-subtle);
+  background: rgba(15, 15, 30, 0.55);
+  border-bottom: 1px solid rgba(15, 52, 96, 0.65);
+}
+
 .char-search__option {
   width: 100%;
   min-height: 48px;

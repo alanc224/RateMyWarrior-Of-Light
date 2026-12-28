@@ -1,12 +1,17 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { SignedOut, useClerk } from '@clerk/clerk-react';
 import WorldSelector from '../../components/WorldSelector/WorldSelector';
 import CharacterSearchInput from '../../components/CharacterSearchInput/CharacterSearchInput';
 import AccountButtons from '../../components/AccountButtons/AccountButtons';
 import FeedbackBanner from '../../components/FeedbackBanner/FeedbackBanner';
+import { lookupCharacterById } from '../../services/api';
 import type { CharacterSuggestion } from '../../services/api';
+import { isAbortError } from '../../services/http';
+import { parseCharacterIdInput } from '../../utils/character';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
+import { queryKeys } from '../../queryClient';
 import { readHomeState } from '../../types/navigation';
 import Logo from '../../assets/homepage/logo.webp';
 import LogoSmall from '../../assets/homepage/logo-500.webp';
@@ -20,11 +25,23 @@ function Home() {
   useDocumentTitle();
   const navigate = useNavigate();
   const location = useLocation();
+  const queryClient = useQueryClient();
+  const [searchMode, setSearchMode] = useState<'name' | 'id'>('name');
   const [selectedWorld, setSelectedWorld] = useState('');
   const [characterName, setCharacterName] = useState('');
+  const [characterIdInput, setCharacterIdInput] = useState('');
+  const [idLookupError, setIdLookupError] = useState<string | null>(null);
+  const [isLookingUpId, setIsLookingUpId] = useState(false);
   const [accessNotice, setAccessNotice] = useState<string | null>(null);
+  const idLookupControllerRef = useRef<AbortController | null>(null);
 
   const { openSignUp, openSignIn } = useClerk();
+
+  useEffect(() => {
+    return () => {
+      idLookupControllerRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const { showLogin, from, accessDenied } = readHomeState(location.state);
@@ -39,11 +56,56 @@ function Home() {
     navigate('/', { replace: true, state: {} });
   }, [location.state, openSignIn, navigate]);
 
+  const switchSearchMode = (mode: 'name' | 'id') => {
+    idLookupControllerRef.current?.abort();
+    idLookupControllerRef.current = null;
+    setIsLookingUpId(false);
+    setIdLookupError(null);
+    setSearchMode(mode);
+  };
+
   const handleSearch = () => {
     if (!characterName.trim()) {
       return;
     }
     navigate(buildSearchPath(characterName, selectedWorld));
+  };
+
+  const handleIdSearch = async () => {
+    const parsedId = parseCharacterIdInput(characterIdInput);
+    if (!parsedId) {
+      setIdLookupError('Please enter a valid numeric Lodestone Character ID.');
+      return;
+    }
+
+    idLookupControllerRef.current?.abort();
+    const controller = new AbortController();
+    idLookupControllerRef.current = controller;
+    setIdLookupError(null);
+    setIsLookingUpId(true);
+
+    try {
+      const found = await lookupCharacterById(parsedId, controller.signal);
+      if (controller.signal.aborted) return;
+      if (!found) {
+        setIdLookupError('Player not found.');
+        return;
+      }
+      queryClient.setQueryData(queryKeys.character(found.id), found);
+      navigate(`/detailpage/${encodeURIComponent(found.id)}`, { state: found });
+    } catch (error) {
+      if (isAbortError(error) || controller.signal.aborted) return;
+      setIdLookupError(
+        error instanceof Error
+          ? error.message
+          : 'Could not look up this player right now. Please try again.'
+      );
+    } finally {
+      if (idLookupControllerRef.current === controller) {
+        idLookupControllerRef.current = null;
+        setIsLookingUpId(false);
+      }
+    }
   };
 
   const handleSelectSuggestion = (suggestion: CharacterSuggestion) => {
@@ -82,43 +144,109 @@ function Home() {
 
           <h1>Search for a Player</h1>
 
-          <div className="search-step">
-            <span id="home-world-label" className="search-label">
-              Select World (optional)
-            </span>
-            <WorldSelector
-              id="home-world-trigger"
-              ariaLabelledBy="home-world-label"
-              value={selectedWorld}
-              onChange={setSelectedWorld}
-              placeholder="Any world (optional)"
-            />
+          <div className="search-mode-toggle" role="group" aria-label="Search mode">
+            <button
+              type="button"
+              className={`search-mode-toggle__btn ${searchMode === 'name' ? 'search-mode-toggle__btn--active' : ''}`}
+              aria-pressed={searchMode === 'name'}
+              onClick={() => switchSearchMode('name')}
+            >
+              Search by Name
+            </button>
+            <button
+              type="button"
+              className={`search-mode-toggle__btn ${searchMode === 'id' ? 'search-mode-toggle__btn--active' : ''}`}
+              aria-pressed={searchMode === 'id'}
+              onClick={() => switchSearchMode('id')}
+            >
+              Search by ID
+            </button>
           </div>
 
-          <div className="search-step">
-            <label className="search-label" htmlFor="home-character-input">
-              Enter Character Name
-            </label>
-            <CharacterSearchInput
-              id="home-character-input"
-              value={characterName}
-              onChange={setCharacterName}
-              world={selectedWorld}
-              onSubmit={handleSearch}
-              onSelectSuggestion={handleSelectSuggestion}
-              placeholder="Enter character name..."
-              inputClassName="character-input"
-            />
-          </div>
+          {searchMode === 'name' ? (
+            <>
+              <div className="search-step">
+                <span id="home-world-label" className="search-label">
+                  Select World (optional)
+                </span>
+                <WorldSelector
+                  id="home-world-trigger"
+                  ariaLabelledBy="home-world-label"
+                  value={selectedWorld}
+                  onChange={setSelectedWorld}
+                  placeholder="Any world (optional)"
+                />
+              </div>
 
-          <button
-            type="button"
-            className="primary-btn search-button"
-            onClick={handleSearch}
-            disabled={!characterName.trim()}
-          >
-            Search Player
-          </button>
+              <div className="search-step">
+                <label className="search-label" htmlFor="home-character-input">
+                  Enter Character Name
+                </label>
+                <CharacterSearchInput
+                  id="home-character-input"
+                  value={characterName}
+                  onChange={setCharacterName}
+                  world={selectedWorld}
+                  onSubmit={handleSearch}
+                  onSelectSuggestion={handleSelectSuggestion}
+                  placeholder="Enter character name..."
+                  inputClassName="character-input"
+                />
+              </div>
+
+              <button
+                type="button"
+                className="primary-btn search-button"
+                onClick={handleSearch}
+                disabled={!characterName.trim()}
+              >
+                Search Player
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="search-step">
+                <label className="search-label" htmlFor="home-character-id-input">
+                  Enter Lodestone Character ID
+                </label>
+                <input
+                  id="home-character-id-input"
+                  type="search"
+                  enterKeyHint="search"
+                  autoComplete="off"
+                  maxLength={120}
+                  className="character-input"
+                  placeholder="e.g. 8165427 or Lodestone URL..."
+                  value={characterIdInput}
+                  onChange={(e) => {
+                    setCharacterIdInput(e.target.value);
+                    if (idLookupError) setIdLookupError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && characterIdInput.trim() && !isLookingUpId) {
+                      void handleIdSearch();
+                    }
+                  }}
+                />
+                {idLookupError && (
+                  <p className="search-id-error" role="alert">
+                    {idLookupError}
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="primary-btn search-button"
+                onClick={() => {
+                  void handleIdSearch();
+                }}
+                disabled={!characterIdInput.trim() || isLookingUpId}
+              >
+                {isLookingUpId ? 'Searching...' : 'Find Player'}
+              </button>
+            </>
+          )}
         </section>
 
         <section className="home-more-info">

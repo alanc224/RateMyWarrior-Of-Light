@@ -1,6 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
 import { delay } from './delay';
-import { isValidCharacterId, normalizeCharacter, sortPlayersByRating } from './character';
+import {
+  isValidCharacterId,
+  parseCharacterIdInput,
+  normalizeCharacter,
+  sortPlayersByRating,
+} from './character';
 import { buildSearchPath } from './searchPath';
 import { clampPage, parsePageParam, MAX_SEARCH_PAGE } from './pagination';
 import { isSafeRedirectPath, readHomeState } from '../types/navigation';
@@ -187,5 +192,21 @@ describe('delay', () => {
     controller.abort();
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
     vi.useRealTimers();
+  });
+});
+
+describe('parseCharacterIdInput', () => {
+  it('accepts plain numeric IDs and Lodestone character URLs', () => {
+    expect(parseCharacterIdInput('8165427')).toBe('8165427');
+    expect(parseCharacterIdInput('  8165427  ')).toBe('8165427');
+    expect(
+      parseCharacterIdInput('https://na.finalfantasyxiv.com/lodestone/character/8165427/')
+    ).toBe('8165427');
+    expect(
+      parseCharacterIdInput('https://eu.finalfantasyxiv.com/lodestone/character/42?foo=bar')
+    ).toBe('42');
+    expect(parseCharacterIdInput('01234')).toBeNull();
+    expect(parseCharacterIdInput('Shin Sakura')).toBeNull();
+    expect(parseCharacterIdInput('')).toBeNull();
   });
 });

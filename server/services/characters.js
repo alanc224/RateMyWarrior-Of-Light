@@ -2,7 +2,7 @@ const mongoose = require('mongoose');
 const Character = require('../models/players');
 const Review = require('../models/reviews');
 const { fetchProxyJson } = require('./proxy');
-const { isValidCharacterId } = require('../utils/validation');
+const { DATA_CENTER_WORLDS, isValidCharacterId } = require('../utils/validation');
 const { logger } = require('../utils/logger');
 
 // Portraits stay current on their own (the Lodestone keeps a stable image URL and swaps the file), so a
@@ -364,6 +364,36 @@ function startCharacterPruner() {
     };
 }
 
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const LOCAL_SEARCH_PAGE_SIZE = 50;
+const LOCAL_SEARCH_MAX_PAGES = 20;
+
+/**
+ * Looks up a character by ID for the "Search by ID" flow:
+ * 1. Returns stored MongoDB character immediately (0 Lodestone requests, never calls beforeLodestone).
+ * 2. Honors negative-cache cooldowns for recently failed/missing IDs.
+ * 3. Only on an uncached DB miss, invokes optional beforeLodestone() (for miss-only rate limits)
+ *    and fetches from the Lodestone, storing the character in MongoDB if found.
+ */
+async function lookupCharacterById(id, { beforeLodestone } = {}) {
+    const existing = await Character.findById(id);
+    if (existing) {
+        return existing;
+    }
+
+    const cooldown = getCooldown(id);
+    if (cooldown?.error) {
+        throw cooldown.error;
+    }
+
+    if (!inFlightLookups.has(id) && typeof beforeLodestone === 'function') {
+        const allowed = await beforeLodestone();
+        if (!allowed) return null;
+    }
+
+    return startRefresh(id, null);
+}
+
 /**
  * Looks up a character by exact full name on a specific world. FFXIV names are unique per world,
  * so a stored match is a complete search answer. Returns null when not stored or the DB is unavailable.
@@ -383,10 +413,75 @@ async function findStoredExactCharacter(firstName, lastName, world) {
     try {
         return await Character.findOne(
             { serverLower, firstLower: first, lastLower: last },
-            '_id name server portrait'
+            '_id name server portrait updatedAt'
         ).lean();
     } catch (error) {
         logger.error('stored_character_lookup_failed', { error: error.message });
+        return null;
+    }
+}
+
+/**
+ * Searches already-stored characters in MongoDB using B-tree indexed prefix fields
+ * (`firstLower`, `lastLower`, `serverLower`) with pagination. Zero Lodestone requests.
+ * Returns null if the database is unavailable or the query is unusable.
+ */
+async function searchStoredCharacters(characterName, worldName, page = 1, pageSize = LOCAL_SEARCH_PAGE_SIZE) {
+    if (mongoose.connection.readyState !== 1) return null;
+    const cleaned = String(characterName || '')
+        .replace(/"/g, ' ')
+        .trim();
+    const parts = cleaned
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((p) => p.toLowerCase());
+    if (parts.length === 0 || parts.length > 2) return null;
+
+    const filter =
+        parts.length === 1
+            ? { firstLower: new RegExp(`^${escapeRegex(parts[0])}`) }
+            : { firstLower: parts[0], lastLower: new RegExp(`^${escapeRegex(parts[1])}`) };
+
+    if (worldName) {
+        const lowerWorld = String(worldName).trim().toLowerCase();
+        if (lowerWorld.startsWith('_dc_')) {
+            const dcWorlds = DATA_CENTER_WORLDS.get(lowerWorld.slice(4));
+            if (dcWorlds && dcWorlds.length > 0) {
+                filter.serverLower = { $in: dcWorlds };
+            }
+        } else {
+            filter.serverLower = lowerWorld;
+        }
+    }
+
+    const safePage = Math.max(1, Math.min(LOCAL_SEARCH_MAX_PAGES, Number(page) || 1));
+    const skip = (safePage - 1) * pageSize;
+
+    try {
+        const [docs, totalCount] = await Promise.all([
+            Character.find(filter, '_id name server portrait updatedAt')
+                .sort({ firstLower: 1, lastLower: 1, _id: 1 })
+                .skip(skip)
+                .limit(pageSize)
+                .lean(),
+            Character.countDocuments(filter)
+        ]);
+        const totalPages = Math.min(LOCAL_SEARCH_MAX_PAGES, Math.max(1, Math.ceil(totalCount / pageSize)));
+        return {
+            results: docs.map((d) => ({
+                ID: d._id,
+                Name: d.name,
+                World: d.server || worldName || 'Unknown Server',
+                Avatar: d.portrait || '',
+                ...(d.updatedAt ? { updatedAt: d.updatedAt } : {})
+            })),
+            page: safePage,
+            totalPages,
+            paginated: true,
+            source: 'local'
+        };
+    } catch (error) {
+        logger.error('stored_character_search_failed', { error: error.message });
         return null;
     }
 }
@@ -395,7 +490,9 @@ module.exports = {
     MANUAL_REFRESH_COOLDOWN_MS,
     ensureCharacter,
     manualRefreshCharacter,
+    lookupCharacterById,
     findStoredExactCharacter,
+    searchStoredCharacters,
     upsertSearchCharacters,
     pruneUnreviewedCharacters,
     startCharacterPruner,

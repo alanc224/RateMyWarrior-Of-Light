@@ -237,7 +237,7 @@ export default function ModToolsPage() {
         queryClient.invalidateQueries({ queryKey: ['adminStats'] }),
         queryClient.invalidateQueries({ queryKey: ['reviews'] }),
         queryClient.invalidateQueries({ queryKey: ['userReviews'] }),
-        queryClient.invalidateQueries({ queryKey: ['search'] }),
+        queryClient.invalidateQueries({ queryKey: ['bulkRatings'] }),
       ]);
 
       // Best-effort refresh of reports tied to the deleted user's reviews (never mask delete success)

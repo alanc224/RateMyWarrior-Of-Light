@@ -22,8 +22,9 @@ export const queryClient = new QueryClient({
 });
 
 export const queryKeys = {
-  search: (world: string, query: string, page: number) =>
-    ['search', world.toLowerCase(), query.toLowerCase(), page] as const,
+  search: (world: string, query: string, page: number, source: 'local' | 'lodestone' = 'local') =>
+    ['search', source, world.toLowerCase(), query.toLowerCase(), page] as const,
+  bulkRatings: (ids: string[]) => ['bulkRatings', ids.join(',')] as const,
   character: (id: string) => ['character', id] as const,
   reviews: (characterId: string, userId?: string | null) =>
     ['reviews', characterId, userId ?? 'anon'] as const,

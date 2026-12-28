@@ -45,7 +45,8 @@
   color: var(--color-warning);
 }
 
-.stat-card__value.status-offline {
+.stat-card__value.status-offline,
+.stat-card__value.status-blocked {
   color: var(--color-accent-light);
 }
 

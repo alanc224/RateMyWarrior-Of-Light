@@ -286,6 +286,9 @@ func (h *Api) upstreamError(rw http.ResponseWriter, r *http.Request, err error) 
 		slog.Warn("lodestone blocked automated request", "method", r.Method, "path", r.URL.Path, "error", redactError(err))
 		// No Retry-After: a bot challenge won't clear by waiting, so callers must not auto-retry.
 		rw.Header().Set("X-Lodestone-Blocked", "1")
+		if remaining := h.blockedRemaining(); remaining > 0 {
+			rw.Header().Set("X-Lodestone-Block-Seconds", retryAfterSeconds(remaining))
+		}
 		http.Error(rw, "lodestone blocked automated request", http.StatusServiceUnavailable)
 	case errors.Is(err, lodestone.ErrThrottleSaturated):
 		slog.Warn("lodestone throttle saturated", "method", r.Method, "path", r.URL.Path, "error", redactError(err))

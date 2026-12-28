@@ -103,6 +103,12 @@ func (t *ThrottledRoundTripper) InCooldown() bool {
 	return time.Now().Before(t.CoolingDownUntil())
 }
 
+// isBlockStatus reports HTTP status codes that indicate edge bot mitigation rather than a page.
+// Lodestone never legitimately answers public search or character pages with 202 or 403.
+func isBlockStatus(statusCode int) bool {
+	return statusCode == http.StatusAccepted || statusCode == http.StatusForbidden
+}
+
 // BlockedUntil returns the time until which requests are paused after a bot challenge (zero if never).
 func (t *ThrottledRoundTripper) BlockedUntil() time.Time {
 	t.mu.Lock()
@@ -173,6 +179,9 @@ func (t *ThrottledRoundTripper) reserve(r *http.Request) (wait time.Duration, re
 	defer t.mu.Unlock()
 
 	now := time.Now()
+	if now.Before(t.blockedUntil) {
+		return 0, time.Time{}, &PausedError{Remaining: t.blockedUntil.Sub(now)}
+	}
 	start := laterOf(laterOf(t.next, t.cooldownUntil), now)
 	wait = start.Sub(now)
 
@@ -204,19 +213,26 @@ func (t *ThrottledRoundTripper) release(reserved time.Time) {
 	}
 }
 
-// needsCooldownRetry checks whether a cooldown became active while the caller was sleeping.
-// If so, it rolls back the caller's reserved pacing slot (if untouched) so the caller can
-// re-check budget and re-reserve after the cooldown.
-func (t *ThrottledRoundTripper) needsCooldownRetry(reserved time.Time) bool {
+// postWaitAction checks whether a block pause or rate-limit cooldown began while the caller was
+// sleeping. In either case it rolls back the caller's reserved pacing slot (if untouched) so
+// queued waiters never fire into an active block or cooldown.
+func (t *ThrottledRoundTripper) postWaitAction(reserved time.Time) (retry bool, blockedErr error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !time.Now().Before(t.cooldownUntil) {
-		return false
+	now := time.Now()
+	if now.Before(t.blockedUntil) {
+		if !reserved.IsZero() && t.next.Equal(reserved) {
+			t.next = reserved.Add(-t.MinInterval)
+		}
+		return false, &PausedError{Remaining: t.blockedUntil.Sub(now)}
 	}
-	if !reserved.IsZero() && t.next.Equal(reserved) {
-		t.next = reserved.Add(-t.MinInterval)
+	if now.Before(t.cooldownUntil) {
+		if !reserved.IsZero() && t.next.Equal(reserved) {
+			t.next = reserved.Add(-t.MinInterval)
+		}
+		return true, nil
 	}
-	return true
+	return false, nil
 }
 
 func (t *ThrottledRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -270,7 +286,11 @@ func (t *ThrottledRoundTripper) RoundTrip(r *http.Request) (*http.Response, erro
 			t.release(reserved)
 			return nil, err
 		}
-		if !t.needsCooldownRetry(reserved) {
+		retry, blockedErr := t.postWaitAction(reserved)
+		if blockedErr != nil {
+			return nil, blockedErr
+		}
+		if !retry {
 			break
 		}
 	}
@@ -298,7 +318,7 @@ func (t *ThrottledRoundTripper) RoundTrip(r *http.Request) (*http.Response, erro
 // observe starts a global cooldown when the upstream signals overload, and a global pause when it
 // answers with a bot challenge.
 func (t *ThrottledRoundTripper) observe(resp *http.Response) {
-	if resp.StatusCode == http.StatusAccepted {
+	if isBlockStatus(resp.StatusCode) {
 		until := time.Now().Add(t.blockPause())
 		t.mu.Lock()
 		t.blockedUntil = laterOf(t.blockedUntil, until)

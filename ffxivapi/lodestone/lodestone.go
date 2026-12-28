@@ -185,9 +185,9 @@ func (hlp *HTTPClient) RequestContext(ctx context.Context, query string) (io.Rea
 		_ = response.Body.Close()
 		lastStatusCode = response.StatusCode
 
-		// A 202 on a plain page GET is an edge bot challenge, not a page; fail fast and log
+		// A 202 or 403 on a plain page GET is edge bot protection, not a page; fail fast and log
 		// diagnostic headers so operators can see what is answering.
-		if response.StatusCode == http.StatusAccepted {
+		if isBlockStatus(response.StatusCode) {
 			cancel()
 			slog.Warn("lodestone answered with a bot challenge instead of the page; not retrying",
 				"status", response.StatusCode,
@@ -212,6 +212,12 @@ func (hlp *HTTPClient) RequestContext(ctx context.Context, query string) (io.Rea
 			(response.StatusCode == http.StatusServiceUnavailable && retryAfterHeader != "") {
 			if ra := parseRetryAfter(retryAfterHeader, now); ra > wait {
 				wait = ra
+			}
+		}
+		if br, ok := client.Transport.(interface{ BlockedUntil() time.Time }); ok {
+			if rem := time.Until(br.BlockedUntil()); rem > 0 {
+				cancel()
+				return nil, &PausedError{Remaining: rem}
 			}
 		}
 		if cr, ok := client.Transport.(interface{ CoolingDownUntil() time.Time }); ok {

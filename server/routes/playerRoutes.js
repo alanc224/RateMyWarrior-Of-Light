@@ -7,7 +7,10 @@ const {
     suggestLimiter,
     bulkRatingsLimiter,
     characterLookupLimiter,
-    characterRefreshLimiter
+    characterRefreshLimiter,
+    idLookupLimiter,
+    globalLodestoneMissLimiter,
+    runLimiter
 } = require('../middleware/rateLimits');
 const {
     DATA_CENTER_WORLDS,
@@ -16,7 +19,7 @@ const {
     normalizeValidWorld,
     MAX_BULK_IDS
 } = require('../utils/validation');
-const { ensureCharacter, manualRefreshCharacter } = require('../services/characters');
+const { ensureCharacter, manualRefreshCharacter, lookupCharacterById } = require('../services/characters');
 
 const router = express.Router();
 
@@ -180,7 +183,7 @@ router.get('/suggest', suggestLimiter, async (req, res) => {
     const indexed = buildIndexedSuggestionQuery(q, cleanWorld);
     if (!indexed) return res.json([]);
 
-    let candidates = await Character.find(indexed.filter, '_id name server portrait')
+    let candidates = await Character.find(indexed.filter, '_id name server portrait updatedAt')
         .sort({ firstLower: 1, lastLower: 1 })
         .limit(SUGGEST_CANDIDATE_LIMIT)
         .lean();
@@ -190,7 +193,7 @@ router.get('/suggest', suggestLimiter, async (req, res) => {
     if (candidates.length === 0 && process.env.ENABLE_LEGACY_SUGGEST_FALLBACK === 'true') {
         const fallback = buildSuggestionQuery(q, cleanWorld);
         if (fallback) {
-            candidates = await Character.find(fallback.filter, '_id name server portrait')
+            candidates = await Character.find(fallback.filter, '_id name server portrait updatedAt')
                 .sort({ name: 1 })
                 .limit(SUGGEST_CANDIDATE_LIMIT)
                 .lean();
@@ -211,6 +214,7 @@ router.get('/suggest', suggestLimiter, async (req, res) => {
                 name: c.name,
                 server: c.server || 'Unknown Server',
                 portrait: c.portrait || '',
+                ...(c.updatedAt ? { updatedAt: c.updatedAt } : {}),
                 rating: stats?.rating || 0,
                 reviewCount: stats?.reviewCount || 0
             };
@@ -249,6 +253,27 @@ router.post('/sync', syncLimiter, requireSignedIn, async (req, res) => {
     res.json(character);
 });
 
+// Explicit "Search by ID" lookup: checks MongoDB first (0 Lodestone calls); only on a miss
+// does it charge rate limiters and fetch the character from the Lodestone.
+router.get('/lookup/:id', characterLookupLimiter, async (req, res) => {
+    const { id } = req.params;
+    if (!isValidCharacterId(id)) {
+        return res.status(400).json({ error: 'Please enter a valid numeric Lodestone Character ID.' });
+    }
+
+    const character = await lookupCharacterById(id.trim(), {
+        beforeLodestone: async () => {
+            for (const limiter of [idLookupLimiter, globalLodestoneMissLimiter]) {
+                const allowed = await runLimiter(limiter, req, res);
+                if (!allowed) return false;
+            }
+            return true;
+        }
+    });
+    if (!character) return; // rate limiter already sent 429
+    res.json(character);
+});
+
 // On-demand Lodestone refresh for an already-stored character (per-character cooldown enforced).
 // Unknown IDs return 404 without scraping.
 router.post('/:id/refresh', characterRefreshLimiter, async (req, res) => {
@@ -264,9 +289,9 @@ router.post('/:id/refresh', characterRefreshLimiter, async (req, res) => {
     res.json(result);
 });
 
-// Looks up an already-stored character by ID. Stale (>30d) characters are returned immediately and
-// refreshed from the Lodestone in the background (with failure backoff).
-// Unknown IDs return 404 without scraping so anonymous callers cannot enumerate Lodestone IDs.
+// Looks up an already-stored character by ID with zero Lodestone traffic (portraits stay current via
+// img2.finalfantasyxiv.com, search results refresh characters for free, and users can click "Update").
+// Unknown IDs return 404 without scraping so anonymous callers and crawlers cannot trigger Lodestone hits.
 router.get('/:id', characterLookupLimiter, async (req, res) => {
     const { id } = req.params;
     if (!isValidCharacterId(id)) {
@@ -278,8 +303,7 @@ router.get('/:id', characterLookupLimiter, async (req, res) => {
     if (!existing) {
         return res.status(404).json({ error: 'Character not found.' });
     }
-    const character = await ensureCharacter(cleanId, existing, { background: true });
-    res.json(character);
+    res.json(existing);
 });
 
 router.buildIndexedSuggestionQuery = buildIndexedSuggestionQuery;

@@ -289,7 +289,7 @@ const RatingPage = () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['reviews', character.id] }),
         queryClient.invalidateQueries({ queryKey: ['userReviews'] }),
-        queryClient.invalidateQueries({ queryKey: ['search'] }),
+        queryClient.invalidateQueries({ queryKey: ['bulkRatings'] }),
         queryClient.invalidateQueries({ queryKey: ['adminStats'] }),
       ]);
       // Replace so Back from the character page doesn't return to a stale form

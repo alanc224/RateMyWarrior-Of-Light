@@ -194,6 +194,14 @@ func (crt *CacheRoundTripper) CoolingDownUntil() time.Time {
 	return time.Time{}
 }
 
+// BlockedUntil delegates to the underlying transport when it tracks upstream bot-challenge pauses.
+func (crt *CacheRoundTripper) BlockedUntil() time.Time {
+	if br, ok := crt.baseTransport().(interface{ BlockedUntil() time.Time }); ok {
+		return br.BlockedUntil()
+	}
+	return time.Time{}
+}
+
 func (crt *CacheRoundTripper) maxEntries() int {
 	if crt.MaxEntries > 0 {
 		return crt.MaxEntries

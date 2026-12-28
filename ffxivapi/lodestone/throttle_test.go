@@ -522,3 +522,90 @@ func TestThrottledRoundTripper_PausesAllRequestsAfterBotChallenge(t *testing.T) 
 		t.Fatalf("expected no upstream request during the pause, got %d hits", got)
 	}
 }
+
+func TestThrottledRoundTripper_QueuedWaiterAbortsWhenBlockStarts(t *testing.T) {
+	var hits int32
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	upstream := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		n := atomic.AddInt32(&hits, 1)
+		if n == 1 {
+			close(started)
+			<-gate
+		}
+		return &http.Response{
+			StatusCode: http.StatusAccepted,
+			Body:       io.NopCloser(strings.NewReader("challenge")),
+			Header:     http.Header{},
+			Request:    r,
+		}, nil
+	})
+	throttle := &ThrottledRoundTripper{
+		RoundTripper:  upstream,
+		MinInterval:   150 * time.Millisecond,
+		MaxConcurrent: 2,
+		BlockPause:    time.Minute,
+	}
+
+	req1, _ := http.NewRequest(http.MethodGet, "https://example.test/lodestone/character/?q=a", nil)
+	req2, _ := http.NewRequest(http.MethodGet, "https://example.test/lodestone/character/?q=b", nil)
+
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := throttle.RoundTrip(req1)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		errCh <- err
+	}()
+	<-started
+
+	// req2 enters the pacing wait BEFORE req1 finishes with 202
+	errCh2 := make(chan error, 1)
+	go func() {
+		resp, err := throttle.RoundTrip(req2)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		errCh2 <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("req1 unexpected err: %v", err)
+	}
+	err2 := <-errCh2
+	var perr *PausedError
+	if !errors.Is(err2, ErrBlocked) || !errors.As(err2, &perr) {
+		t.Fatalf("expected queued waiter to abort with PausedError after 202, got %v", err2)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("expected queued waiter NOT to hit upstream after block started, got %d hits", got)
+	}
+}
+
+func TestThrottledRoundTripper_PausesAllRequestsOn403(t *testing.T) {
+	var hits int32
+	upstream := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		atomic.AddInt32(&hits, 1)
+		return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader("blocked")), Header: http.Header{}, Request: r}, nil
+	})
+	throttle := &ThrottledRoundTripper{RoundTripper: upstream, BlockPause: time.Minute}
+
+	req1, _ := http.NewRequest(http.MethodGet, "https://example.test/lodestone/character/?q=a", nil)
+	resp, err := throttle.RoundTrip(req1)
+	if err != nil {
+		t.Fatalf("first 403 request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	req2, _ := http.NewRequest(http.MethodGet, "https://example.test/lodestone/character/?q=b", nil)
+	_, err = throttle.RoundTrip(req2)
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("expected ErrBlocked after 403, got %v", err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("expected 1 upstream hit after 403 pause, got %d", got)
+	}
+}

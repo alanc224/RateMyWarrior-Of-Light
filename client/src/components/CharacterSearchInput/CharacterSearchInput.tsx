@@ -182,6 +182,25 @@ export default function CharacterSearchInput({
     }
 
     if (event.key === 'Enter') {
+      // If the user typed an exact full name on a specific world and it's already in the loaded
+      // suggestions for this exact query, jump straight to the profile (0 Lodestone requests).
+      const cleanWorld = world.trim().toLowerCase();
+      const currentKey = buildSuggestionKey(value, world);
+      const normalizedName = value.replace(/"/g, ' ').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (
+        cleanWorld &&
+        !cleanWorld.startsWith('_dc_') &&
+        normalizedName.split(' ').length === 2 &&
+        suggestionsKeyRef.current === currentKey
+      ) {
+        const exactMatch = suggestions.find((s) => s.name.trim().toLowerCase() === normalizedName);
+        if (exactMatch) {
+          event.preventDefault();
+          handleSelect(exactMatch);
+          return;
+        }
+      }
+
       cancelPendingSuggestions();
       setIsOpen(false);
       setActiveIndex(-1);
@@ -242,6 +261,9 @@ export default function CharacterSearchInput({
           tabIndex={-1}
           onMouseDown={(e) => e.preventDefault()}
         >
+          <div className="char-search__hint" aria-hidden="true">
+            Stored players — click or press ↓ + Enter for instant profile
+          </div>
           {suggestions.map((suggestion, index) => {
             const isActive = index === activeIndex;
             const showPortrait =

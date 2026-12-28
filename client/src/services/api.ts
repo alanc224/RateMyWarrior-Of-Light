@@ -10,6 +10,7 @@ interface LodestoneSearchResult {
   Name: string;
   World: string;
   Avatar?: string;
+  updatedAt?: string;
 }
 
 export interface CharacterRating {
@@ -23,6 +24,7 @@ export interface CharacterSuggestion {
   name: string;
   server: string;
   portrait: string;
+  updatedAt?: string;
   rating?: number;
   reviewCount?: number;
 }
@@ -91,16 +93,20 @@ export interface AdminStats {
   totalUsers: number;
   characterLookups: number;
   totalReviews: number;
-  apiGateStatus: 'ONLINE' | 'DEGRADED' | 'OFFLINE' | 'RATE_LIMITED';
+  apiGateStatus: 'ONLINE' | 'DEGRADED' | 'OFFLINE' | 'RATE_LIMITED' | 'BLOCKED';
   cacheHitRate: number;
   openReports: number;
 }
+
+export type SearchSource = 'local' | 'lodestone';
 
 export interface SearchCharactersResponse {
   results: PlayerInfo[];
   page: number;
   totalPages: number;
   paginated: boolean;
+  source?: SearchSource;
+  exactMatch?: boolean;
 }
 
 interface RawSearchPageResponse {
@@ -108,6 +114,8 @@ interface RawSearchPageResponse {
   page?: unknown;
   totalPages?: unknown;
   paginated?: unknown;
+  source?: unknown;
+  exactMatch?: unknown;
 }
 
 // Server-side cap for the bulk ratings endpoint
@@ -134,6 +142,7 @@ function mapLodestoneResult(char: LodestoneSearchResult): PlayerInfo {
     characterName: char.Name,
     serverName: char.World,
     portrait: typeof char.Avatar === 'string' ? char.Avatar : undefined,
+    ...(typeof char.updatedAt === 'string' && char.updatedAt ? { updatedAt: char.updatedAt } : {}),
   };
 }
 
@@ -145,15 +154,20 @@ function toPositiveInt(value: unknown, fallback: number): number {
 
 /**
  * Search for characters by name (world is optional, page defaults to 1).
- * The backend scrapes one Lodestone page (up to 50 characters) per request.
+ * `source: 'local'` queries only MongoDB and caches (0 Lodestone requests);
+ * `source: 'lodestone'` queries the Lodestone (using the 12h search cache when available).
  */
 export async function searchCharacters(
   name: string,
   world: string,
   page = 1,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  source?: SearchSource
 ): Promise<SearchCharactersResponse> {
   const params = new URLSearchParams({ name, world, page: String(page) });
+  if (source) {
+    params.set('source', source);
+  }
 
   let data: unknown;
   try {
@@ -185,11 +199,15 @@ export async function searchCharacters(
 
   const raw: RawSearchPageResponse = isRecord(data) ? data : {};
   const rawResults = Array.isArray(raw.results) ? raw.results : [];
+  const resolvedSource: SearchSource | undefined =
+    raw.source === 'local' || raw.source === 'lodestone' ? raw.source : undefined;
   return {
     results: rawResults.filter(isLodestoneResult).map(mapLodestoneResult),
     page: toPositiveInt(raw.page, page),
     totalPages: toPositiveInt(raw.totalPages, 1),
     paginated: Boolean(raw.paginated),
+    ...(resolvedSource ? { source: resolvedSource } : {}),
+    ...(raw.exactMatch ? { exactMatch: true } : {}),
   };
 }
 
@@ -266,6 +284,33 @@ export async function fetchCharacter(
     });
   } catch (error) {
     if (error instanceof ApiError && (error.status === 404 || error.status === 400)) {
+      return null;
+    }
+    throw error;
+  }
+
+  if (data === null) return null;
+  const character = normalizeCharacter(data, id);
+  if (!character) {
+    throw new Error('Received invalid character data. Please try again.');
+  }
+  return character;
+}
+
+// Explicit "Search by ID" lookup: checks MongoDB first (0 Lodestone calls) and falls back to Lodestone.
+// Returns null when the character does not exist (404).
+export async function lookupCharacterById(
+  id: string,
+  signal?: AbortSignal
+): Promise<CharacterSummary | null> {
+  let data: unknown;
+  try {
+    data = await apiRequest(`/api/players/lookup/${encodeURIComponent(id)}`, {
+      signal,
+      fallbackError: 'Could not look up this character right now. Please try again later.',
+    });
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) {
       return null;
     }
     throw error;
@@ -649,6 +694,7 @@ const VALID_API_GATE_STATUSES: ReadonlySet<string> = new Set([
   'DEGRADED',
   'OFFLINE',
   'RATE_LIMITED',
+  'BLOCKED',
 ]);
 
 function isFiniteNonNegativeNumber(value: unknown): value is number {

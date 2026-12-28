@@ -335,6 +335,44 @@ describe('CharacterSearchInput', () => {
     fireEvent.focus(input);
     expect(screen.queryByRole('option', { name: /Yuna/i })).not.toBeInTheDocument();
   });
+
+  it('selects an exact stored full-name match on Enter when a specific world is chosen', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify([
+          { id: '8165427', name: 'Shin Sakura', server: 'Faerie (Aether)', portrait: '' },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const onSubmit = vi.fn();
+    const onSelectSuggestion = vi.fn();
+    render(
+      <CharacterSearchInput
+        value="Shin Sakura"
+        onChange={vi.fn()}
+        world="Faerie"
+        onSubmit={onSubmit}
+        onSelectSuggestion={onSelectSuggestion}
+      />
+    );
+
+    const input = screen.getByRole('combobox');
+    fireEvent.focus(input);
+    await waitFor(() =>
+      expect(screen.getByRole('option', { name: /Shin Sakura/i })).toBeInTheDocument()
+    );
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSelectSuggestion).toHaveBeenCalledWith({
+      id: '8165427',
+      name: 'Shin Sakura',
+      server: 'Faerie (Aether)',
+      portrait: '',
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
 });
 
 describe('BarChart', () => {

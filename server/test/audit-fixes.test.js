@@ -24,6 +24,8 @@ const searchCache = require('../services/searchCache');
 const mongoose = require('mongoose');
 const RateLimitHit = require('../models/rateLimitHit');
 const SearchCacheModel = require('../models/searchCache');
+const StatsModel = require('../models/stats');
+const proxy = require('../services/proxy');
 const { MongoRateLimitStore } = require('../middleware/mongoRateLimitStore');
 const { normalizeEmail, emailLookupCandidates } = require('../utils/email');
 const { isValidSearchName, normalizeValidWorld } = require('../utils/validation');
@@ -158,13 +160,15 @@ test('character search negatively caches upstream failures and maps 503/400', as
 
 test('character search reports a Lodestone block distinctly and negatively caches it', async (t) => {
     searchCache.clearSearchCache();
+    proxy.resetProxyBlockState();
+    t.after(() => proxy.resetProxyBlockState());
     process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
     let calls = 0;
     mockProxyFetch(t, async () => {
         calls++;
         return new Response('lodestone blocked automated request', {
             status: 503,
-            headers: { 'X-Lodestone-Blocked': '1' }
+            headers: { 'X-Lodestone-Blocked': '1', 'X-Lodestone-Block-Seconds': '600' }
         });
     });
 
@@ -176,13 +180,19 @@ test('character search reports a Lodestone block distinctly and negatively cache
             assert.equal(body.code, 'LODESTONE_BLOCKED');
             assert.match(body.error, /blocking/i);
         }
-        assert.equal(calls, 1, 'repeat request should come from the negative cache, not the proxy');
+        // Even a DIFFERENT search fails fast locally without calling the proxy during the block
+        const other = await fetch(`${baseUrl}/api/characters?name=Cloud&world=Odin`);
+        assert.equal(other.status, 503);
+        assert.equal((await other.json()).code, 'LODESTONE_BLOCKED');
+        assert.equal(calls, 1, 'repeat and other queries during block should not hit the proxy');
     });
     searchCache.clearSearchCache();
 });
 
 test('character search answers an exact stored name on a specific world from the database', async (t) => {
     searchCache.clearSearchCache();
+    proxy.resetProxyBlockState();
+    t.after(() => proxy.resetProxyBlockState());
     process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
     const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
     Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
@@ -208,6 +218,7 @@ test('character search answers an exact stored name on a specific world from the
     t.mock.method(Character, 'bulkWrite', async () => ({}));
     t.mock.method(SearchCacheModel, 'findOne', () => ({ lean: async () => null }));
     t.mock.method(SearchCacheModel, 'findOneAndUpdate', async () => ({}));
+    t.mock.method(StatsModel, 'findOne', () => ({ lean: async () => null }));
     let proxyCalls = 0;
     mockProxyFetch(t, async () => {
         proxyCalls++;
@@ -240,6 +251,8 @@ test('character search answers an exact stored name on a specific world from the
 
 test('character search persists results in MongoDB and serves them after an in-memory cache wipe', async (t) => {
     searchCache.clearSearchCache();
+    proxy.resetProxyBlockState();
+    t.after(() => proxy.resetProxyBlockState());
     process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
     const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
     Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
@@ -251,6 +264,7 @@ test('character search persists results in MongoDB and serves them after an in-m
     const dbCache = new Map();
     t.mock.method(Character, 'findOne', () => ({ lean: async () => null }));
     t.mock.method(Character, 'bulkWrite', async () => ({}));
+    t.mock.method(StatsModel, 'findOne', () => ({ lean: async () => null }));
     t.mock.method(SearchCacheModel, 'findOne', (filter) => ({
         lean: async () => {
             const doc = dbCache.get(filter._id);
@@ -290,12 +304,22 @@ test('character search persists results in MongoDB and serves them after an in-m
         assert.equal(body.results.length, 1);
         assert.equal(body.results[0].Name, 'Cloud Strife');
         assert.equal(proxyCalls, 1, 'second search after memory wipe should be served from MongoDB');
+
+        // Out-of-range page short-circuits using MongoDB's cached page 1 (0 proxy calls)
+        const p3 = await fetch(`${baseUrl}/api/characters?name=Cloud&world=Odin&page=3`);
+        assert.equal(p3.status, 200);
+        const p3Body = await p3.json();
+        assert.deepEqual(p3Body.results, []);
+        assert.equal(p3Body.totalPages, 1);
+        assert.equal(proxyCalls, 1, 'out-of-range page must not hit the proxy when page 1 is cached');
     });
     searchCache.clearSearchCache();
 });
 
 test('POST /api/players/:id/refresh updates stale characters, enforces per-character cooldown, and rejects unknown IDs', async (t) => {
     characters.clearCharacterCooldowns();
+    proxy.resetProxyBlockState();
+    t.after(() => proxy.resetProxyBlockState());
     process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
 
     const store = new Map([
@@ -1102,7 +1126,8 @@ test('usernameIndex short-circuits empty lookups and preserves mutations during 
 });
 
 test('probeProxyHealth checks /status with X-Api-Key and falls back to / on 404', async (t) => {
-    const proxy = require('../services/proxy');
+    proxy.resetProxyBlockState();
+    t.after(() => proxy.resetProxyBlockState());
     const prevUrl = process.env.EXTERNAL_API_PROXY;
     const prevKey = process.env.EXTERNAL_API_KEY;
     process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
@@ -1127,4 +1152,219 @@ test('probeProxyHealth checks /status with X-Api-Key and falls back to / on 404'
     assert.equal(status1, 'RATE_LIMITED');
     assert.equal(requested[0].url, 'http://proxy.test/status');
     assert.equal(requested[0].key, 'secret-key-123');
+});
+
+test('proxy persists Lodestone block pause in MongoDB across restarts and reports BLOCKED status', async (t) => {
+    proxy.resetProxyBlockState();
+    t.after(() => proxy.resetProxyBlockState());
+    const prevUrl = process.env.EXTERNAL_API_PROXY;
+    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    t.after(() => {
+        if (prevUrl === undefined) delete process.env.EXTERNAL_API_PROXY;
+        else process.env.EXTERNAL_API_PROXY = prevUrl;
+    });
+
+    const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+    t.after(() => {
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete mongoose.connection.readyState;
+    });
+
+    let persistedUntil = null;
+    t.mock.method(StatsModel, 'findOne', () => ({
+        lean: async () => (persistedUntil ? { lodestoneBlockedUntil: persistedUntil } : null)
+    }));
+    t.mock.method(StatsModel, 'findOneAndUpdate', async (_filter, update) => {
+        persistedUntil = update.$max.lodestoneBlockedUntil;
+        return { lodestoneBlockedUntil: persistedUntil };
+    });
+
+    let hits = 0;
+    mockProxyFetch(t, async () => {
+        hits++;
+        return new Response('blocked', {
+            status: 503,
+            headers: { 'X-Lodestone-Blocked': '1', 'X-Lodestone-Block-Seconds': '300' }
+        });
+    });
+
+    await assert.rejects(proxy.fetchProxyJson('/character/search', { params: { name: 'Cloud' } }), {
+        code: 'LODESTONE_BLOCKED'
+    });
+    assert.equal(hits, 1);
+    assert.ok(persistedUntil && persistedUntil.getTime() > Date.now() + 200_000);
+    assert.equal(await proxy.checkProxyHealth(), 'BLOCKED');
+
+    // Simulate a Node server restart (wipes in-memory state); MongoDB restores the pause with 0 proxy hits
+    proxy.resetProxyBlockState();
+    await assert.rejects(proxy.fetchProxyJson('/character/search', { params: { name: 'Tifa' } }), {
+        code: 'LODESTONE_BLOCKED'
+    });
+    assert.equal(hits, 1, 'hydrated block pause from MongoDB must prevent calling the proxy');
+    assert.equal(await proxy.checkProxyHealth(), 'BLOCKED');
+});
+
+test('GET /api/players/:id serves even stale stored characters with zero Lodestone calls', async (t) => {
+    proxy.resetProxyBlockState();
+    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    const veryOld = {
+        _id: '5551234',
+        name: 'Ancient Warrior',
+        server: 'Faerie [Aether]',
+        portrait: 'https://img2.finalfantasyxiv.com/f/old.jpg',
+        updatedAt: new Date(Date.now() - 90 * 24 * 60 * 60 * 1000)
+    };
+    t.mock.method(Character, 'findById', async (id) => (id === '5551234' ? veryOld : null));
+    let proxyHits = 0;
+    mockProxyFetch(t, async () => {
+        proxyHits++;
+        return Response.json({});
+    });
+
+    await withServer(buildTestApp(), async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/players/5551234`);
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        assert.equal(body.name, 'Ancient Warrior');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.equal(proxyHits, 0, 'passive GET /api/players/:id must never trigger Lodestone requests');
+    });
+});
+
+test('GET /api/characters?source=local answers worldless and partial searches from MongoDB even during a Lodestone block', async (t) => {
+    searchCache.clearSearchCache();
+    proxy.resetProxyBlockState();
+    t.after(() => proxy.resetProxyBlockState());
+    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+    t.after(() => {
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete mongoose.connection.readyState;
+    });
+
+    t.mock.method(Character, 'findOne', () => ({ lean: async () => null }));
+    t.mock.method(Character, 'find', () => ({
+        sort: () => ({
+            skip: () => ({
+                limit: () => ({
+                    lean: async () => [
+                        {
+                            _id: '8165427',
+                            name: 'Zeke Waff',
+                            server: 'Faerie [Aether]',
+                            portrait: 'https://img2.finalfantasyxiv.com/f/z.jpg'
+                        }
+                    ]
+                })
+            })
+        })
+    }));
+    t.mock.method(Character, 'countDocuments', async () => 1);
+    t.mock.method(Character, 'bulkWrite', async () => ({}));
+    t.mock.method(SearchCacheModel, 'findOne', () => ({ lean: async () => null }));
+    t.mock.method(SearchCacheModel, 'findOneAndUpdate', async () => ({}));
+    t.mock.method(StatsModel, 'findOne', () => ({ lean: async () => null }));
+
+    let proxyCalls = 0;
+    mockProxyFetch(t, async () => {
+        proxyCalls++;
+        return Response.json({
+            results: [{ ID: 9001, Name: 'Zeke Waff', World: 'Odin [Light]', Avatar: '' }],
+            page: 1,
+            totalPages: 1
+        });
+    });
+
+    await withServer(buildTestApp(), async (baseUrl) => {
+        const localRes = await fetch(`${baseUrl}/api/characters?name=zeke+waff&world=&page=1&source=local`);
+        assert.equal(localRes.status, 200);
+        const localBody = await localRes.json();
+        assert.equal(localBody.source, 'local');
+        assert.equal(localBody.results.length, 1);
+        assert.equal(localBody.results[0].ID, '8165427');
+        assert.equal(proxyCalls, 0, 'source=local must never hit the Lodestone proxy');
+
+        const remoteRes = await fetch(`${baseUrl}/api/characters?name=zeke+waff&world=&page=1&source=lodestone`);
+        assert.equal(remoteRes.status, 200);
+        const remoteBody = await remoteRes.json();
+        assert.equal(remoteBody.source, 'lodestone');
+        assert.equal(remoteBody.results[0].ID, 9001);
+        assert.equal(proxyCalls, 1, 'explicit source=lodestone fetches from the proxy');
+    });
+    searchCache.clearSearchCache();
+});
+
+test('GET /api/players/lookup/:id checks MongoDB first, fetches missing IDs from Lodestone, and caches 404s', async (t) => {
+    characters.clearCharacterCooldowns();
+    proxy.resetProxyBlockState();
+    t.after(() => {
+        characters.clearCharacterCooldowns();
+        proxy.resetProxyBlockState();
+    });
+    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+
+    const stored = new Map([
+        [
+            '8165427',
+            {
+                _id: '8165427',
+                name: 'Shin Sakura',
+                server: 'Faerie [Aether]',
+                portrait: 'https://img2.finalfantasyxiv.com/f/a.jpg'
+            }
+        ]
+    ]);
+    t.mock.method(Character, 'findById', async (id) => stored.get(id) || null);
+    t.mock.method(Character, 'findByIdAndUpdate', async (id, details) => {
+        const doc = { _id: id, ...details, updatedAt: new Date() };
+        stored.set(id, doc);
+        return doc;
+    });
+
+    let proxyCalls = 0;
+    mockProxyFetch(t, async (url) => {
+        proxyCalls++;
+        if (String(url).includes('/character/777777')) {
+            return Response.json({
+                ID: 777777,
+                Name: 'Fresh Adventurer',
+                World: 'Cactuar [Aether]',
+                Avatar: 'https://img2.finalfantasyxiv.com/f/new.jpg'
+            });
+        }
+        return new Response('not found', { status: 404 });
+    });
+
+    await withServer(buildTestApp(), async (baseUrl) => {
+        // Invalid ID -> 400, 0 proxy calls
+        const bad = await fetch(`${baseUrl}/api/players/lookup/notanid`);
+        assert.equal(bad.status, 400);
+        assert.equal(proxyCalls, 0);
+
+        // Already stored -> 200, 0 proxy calls
+        const hit = await fetch(`${baseUrl}/api/players/lookup/8165427`);
+        assert.equal(hit.status, 200);
+        assert.equal((await hit.json()).name, 'Shin Sakura');
+        assert.equal(proxyCalls, 0);
+
+        // Not stored yet, exists on Lodestone -> 200, 1 proxy call, stored for next time
+        const fetched = await fetch(`${baseUrl}/api/players/lookup/777777`);
+        assert.equal(fetched.status, 200);
+        assert.equal((await fetched.json()).name, 'Fresh Adventurer');
+        assert.equal(proxyCalls, 1);
+
+        const cached = await fetch(`${baseUrl}/api/players/lookup/777777`);
+        assert.equal(cached.status, 200);
+        assert.equal(proxyCalls, 1, 'second lookup should be served from MongoDB');
+
+        // Not found on Lodestone -> 404 and negatively cached
+        const miss1 = await fetch(`${baseUrl}/api/players/lookup/404404`);
+        assert.equal(miss1.status, 404);
+        assert.equal(proxyCalls, 2);
+        const miss2 = await fetch(`${baseUrl}/api/players/lookup/404404`);
+        assert.equal(miss2.status, 404);
+        assert.equal(proxyCalls, 2, 'repeated 404 ID should hit negative cache');
+    });
 });

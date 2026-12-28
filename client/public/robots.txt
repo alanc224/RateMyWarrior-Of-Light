@@ -1,0 +1,6 @@
+User-agent: *
+Disallow: /results/
+Disallow: /rating/
+Disallow: /profile
+Disallow: /mod-panel
+Disallow: /admin
