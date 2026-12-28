@@ -290,6 +290,7 @@ const RatingPage = () => {
         queryClient.invalidateQueries({ queryKey: ['reviews', character.id] }),
         queryClient.invalidateQueries({ queryKey: ['userReviews'] }),
         queryClient.invalidateQueries({ queryKey: ['bulkRatings'] }),
+        queryClient.invalidateQueries({ queryKey: ['recentPlayers'] }),
         queryClient.invalidateQueries({ queryKey: ['adminStats'] }),
       ]);
       // Replace so Back from the character page doesn't return to a stale form

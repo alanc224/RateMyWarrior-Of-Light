@@ -14,8 +14,8 @@ const CHARACTER_ID_RE = /^[1-9]\d{0,11}$/;
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 const CLERK_USER_ID_RE = /^user_[A-Za-z0-9]+$/;
 // FFXIV character names across all regions (NA, EU, JP, OC) use ASCII letters, apostrophes, and hyphens,
-// with at least one ASCII letter per word (rejects pure punctuation like "---").
-const SEARCH_NAME_WORD_RE = /^(?=.*[A-Za-z])[A-Za-z'-]{1,15}$/;
+// 2-15 characters per word with at least one ASCII letter (rejects 1-letter noise and pure punctuation like "---").
+const SEARCH_NAME_WORD_RE = /^(?=.*[A-Za-z])[A-Za-z'-]{2,15}$/;
 
 // Canonical FFXIV worlds grouped by Data Center across NA, EU, JP, and Oceania
 const WORLDS_BY_DATA_CENTER = {

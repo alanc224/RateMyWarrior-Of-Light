@@ -75,6 +75,43 @@ describe('http service', () => {
     expect(new ApiError('fail', 500)).toBeInstanceOf(Error);
   });
 
+  it('replaces LODESTONE_BLOCKED error text with a generic server error while preserving code', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: 'The Lodestone is currently blocking character searches from this site.',
+          code: 'LODESTONE_BLOCKED',
+          retryAfterSeconds: 420,
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    await expect(apiRequest('/api/characters')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 503,
+      code: 'LODESTONE_BLOCKED',
+      message: 'A server error occurred. Please try again in about 7 minutes.',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: 'The Lodestone is currently blocking character searches from this site.',
+          code: 'LODESTONE_BLOCKED',
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    await expect(apiRequest('/api/characters')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 503,
+      code: 'LODESTONE_BLOCKED',
+      message: 'A server error occurred. Please try again later.',
+    });
+  });
+
   it('detects AbortError correctly', () => {
     expect(isAbortError(new DOMException('aborted', 'AbortError'))).toBe(true);
     expect(isAbortError(new Error('other'))).toBe(false);

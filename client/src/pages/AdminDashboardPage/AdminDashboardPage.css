@@ -50,6 +50,12 @@
   color: var(--color-accent-light);
 }
 
+.stat-card__subtext {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--color-text-dashboard-muted);
+}
+
 .admin-alert-banner {
   margin-top: 2rem;
   padding: 1rem;

@@ -3,10 +3,10 @@ const StatsModel = require('../models/stats');
 const SearchCacheModel = require('../models/searchCache');
 const { logger } = require('../utils/logger');
 
-// Lodestone search pages barely change day to day; keep them long to avoid repeat upstream requests.
-// Empty results use a shorter TTL so newly created characters become searchable sooner.
-const SEARCH_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
-const EMPTY_SEARCH_CACHE_TTL_MS = 60 * 60 * 1000;
+// World rosters change slowly; keep search pages 48h to minimize repeat Lodestone requests.
+// Empty results use a shorter 2h TTL so newly created characters become searchable sooner.
+const SEARCH_CACHE_TTL_MS = 48 * 60 * 60 * 1000;
+const EMPTY_SEARCH_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
 const SEARCH_CACHE_MAX_ENTRIES = 2000;
 const FAILED_SEARCH_TTL_MS = 30 * 1000;
 const FAILED_SEARCH_MAX_ENTRIES = 500;

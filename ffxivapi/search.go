@@ -27,7 +27,10 @@ type SearchResult struct {
 }
 
 type SearchPageResult struct {
-	Results    []SearchResult `json:"results"`
+	Results []SearchResult `json:"results"`
+	// Discovered carries every valid character parsed on the Lodestone page before name filtering
+	// so callers can seed their local database with up to 50 characters per search (0 extra requests).
+	Discovered []SearchResult `json:"discovered,omitempty"`
 	Page       int            `json:"page"`
 	TotalPages int            `json:"totalPages"`
 }
@@ -223,6 +226,10 @@ func cloneSearchPageResult(r *SearchPageResult) *SearchPageResult {
 		cp.Results = make([]SearchResult, len(r.Results))
 		copy(cp.Results, r.Results)
 	}
+	if r.Discovered != nil {
+		cp.Discovered = make([]SearchResult, len(r.Discovered))
+		copy(cp.Discovered, r.Discovered)
+	}
 	return &cp
 }
 
@@ -270,8 +277,10 @@ func (api *FFXIVAPI) fetchSingleSearchPage(ctx context.Context, lodestoneQuery s
 			return nil, fmt.Errorf("search page %d: %w", page, api.parseFailure(query, "no result entries or empty-result marker"))
 		}
 
+		parsed := parseCharacters(doc)
 		res := &SearchPageResult{
-			Results:    filterAndRankResults(parseCharacters(doc), originalQuery),
+			Results:    filterAndRankResults(parsed, originalQuery),
+			Discovered: parsed,
 			Page:       page,
 			TotalPages: parseTotalPages(doc),
 		}

@@ -26,6 +26,7 @@ const reviewSchema = new Schema({
 
 reviewSchema.index({ character_id: 1, date: -1, _id: -1 });
 reviewSchema.index({ global_user_hash: 1, _id: -1 });
+reviewSchema.index({ date: -1, _id: -1 });
 // Partial index skips all unvoted reviews when cleaning up a deleted user's votes
 reviewSchema.index({ voteCount: 1 }, { partialFilterExpression: { voteCount: { $gt: 0 } } });
 

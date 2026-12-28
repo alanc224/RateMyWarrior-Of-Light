@@ -26,7 +26,7 @@ Lightweight Go HTTP proxy that scrapes FFXIV Lodestone character search pages an
 | `FFXIVAPI_BLOCK_PAUSE_SECONDS` | `600` | After a bot challenge, how long every outgoing Lodestone request is paused |
 
 If the Lodestone answers with `202 Accepted` (an edge bot challenge instead of the page), the request is **not** retried: it is logged and returned as `503` with an `X-Lodestone-Blocked: 1` header so callers can show a clear message. All outgoing requests are then paused for `FFXIVAPI_BLOCK_PAUSE_SECONDS` (failing instantly with the same `503`) so our own traffic doesn't keep the server IP flagged; `/status` reports `503 BLOCKED` during the pause.
-| `FFXIVAPI_NOCACHE` | `false` | Set to `true` to disable the 12-hour in-memory parsed-result LRU cache (up to 1,000 entries per cache for characters and search pages; concurrent cache misses are still coalesced via singleflight) |
+| `FFXIVAPI_NOCACHE` | `false` | Set to `true` to disable the 48-hour in-memory parsed-result LRU cache (up to 1,000 entries per cache for characters and search pages; concurrent cache misses are still coalesced via singleflight) |
 | `FFXIVAPI_LOGLVL` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
 | `FFXIVAPI_LOGFMT` | `json` | Log output format (`json` or `text`) |
 

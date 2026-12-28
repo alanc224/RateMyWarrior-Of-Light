@@ -123,6 +123,9 @@ func TestSearchPageQuotedSingleRequestNoFallback(t *testing.T) {
 	if len(res.Results) != 2 {
 		t.Fatalf("expected 2 filtered results, got %+v", res.Results)
 	}
+	if len(res.Discovered) != 4 {
+		t.Fatalf("expected all 4 parsed characters in Discovered, got %+v", res.Discovered)
+	}
 	if res.Results[0].Name != "Shin Sakura" || res.Results[1].Name != "Shin Sakuraba" {
 		t.Fatalf("expected ranked order [Shin Sakura, Shin Sakuraba], got %+v", res.Results)
 	}
@@ -252,7 +255,7 @@ func TestSearchPage_InvalidQueries(t *testing.T) {
 	client := &mapLodestoneClient{pages: map[string]string{}}
 	api := &FFXIVAPI{Lodestone: client}
 
-	for _, name := range []string{"Shin Sakura Extra", `""`, "   ", "---", "'''", "Cloud123", strings.Repeat("a", 16)} {
+	for _, name := range []string{"a", "Shin a", "Shin Sakura Extra", `""`, "   ", "---", "'''", "Cloud123", strings.Repeat("a", 16)} {
 		if _, err := api.SearchPage(name, "", 1); !errors.Is(err, ErrInvalidQuery) {
 			t.Errorf("SearchPage(%q) error = %v, want ErrInvalidQuery", name, err)
 		}

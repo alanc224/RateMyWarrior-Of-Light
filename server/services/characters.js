@@ -1,7 +1,7 @@
 const mongoose = require('mongoose');
 const Character = require('../models/players');
 const Review = require('../models/reviews');
-const { fetchProxyJson } = require('./proxy');
+const { fetchProxyJson, formatBlockedMessage, getBlockRemainingSeconds } = require('./proxy');
 const { DATA_CENTER_WORLDS, isValidCharacterId } = require('../utils/validation');
 const { logger } = require('../utils/logger');
 
@@ -17,8 +17,9 @@ const PRUNE_BATCH_SIZE = 500;
 const PRUNE_MAX_BATCHES_PER_RUN = 20;
 // After a failed Lodestone refresh, keep serving stored data for a while instead of retrying on every request
 const REFRESH_FAILURE_COOLDOWN_MS = 60 * 60 * 1000;
-// Unknown/invalid IDs that failed lookup are remembered briefly so repeated requests don't re-scrape
+// Transient failures on unknown IDs back off briefly; confirmed 404s stay cached much longer
 const MISSING_LOOKUP_COOLDOWN_MS = 5 * 60 * 1000;
+const MISSING_NOT_FOUND_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 2 hours
 const MAX_COOLDOWN_ENTRIES = 5000;
 const ALLOWED_IMAGE_HOST_SUFFIX = '.finalfantasyxiv.com';
 const inFlightLookups = new Map();
@@ -27,10 +28,11 @@ const refreshCooldowns = new Map(); // id -> { until, error }
 let pruneCursor = null;
 
 class CharacterLookupError extends Error {
-    constructor(message, status, code = null) {
+    constructor(message, status, code = null, retryAfterSeconds = null) {
         super(message);
         this.status = status;
         this.code = code;
+        this.retryAfterSeconds = retryAfterSeconds;
         this.expose = true;
     }
 }
@@ -94,12 +96,12 @@ function toLookupError(error, { manual = false } = {}) {
         return new CharacterLookupError('Character not found on the Lodestone.', 404);
     }
     if (error.code === 'LODESTONE_BLOCKED') {
+        const retryAfterSeconds = getBlockRemainingSeconds() || error.retryAfterSeconds || 0;
         return new CharacterLookupError(
-            manual
-                ? 'The Lodestone is currently blocking character updates from this site. Please try again later.'
-                : 'The Lodestone is currently blocking character lookups from this site. Please try again later.',
+            formatBlockedMessage(manual ? 'character updates' : 'character lookups', retryAfterSeconds),
             503,
-            'LODESTONE_BLOCKED'
+            'LODESTONE_BLOCKED',
+            retryAfterSeconds || null
         );
     }
     if (manual && (error.status === 429 || error.status === 503)) {
@@ -135,7 +137,8 @@ async function refreshCharacter(id, existing, { fresh = false, throwOnError = fa
             // Stale data is better than failing when the Lodestone is unavailable
             return existing;
         }
-        setCooldown(id, MISSING_LOOKUP_COOLDOWN_MS, lookupError, { isFailure: true });
+        const missingCooldownMs = error.status === 404 ? MISSING_NOT_FOUND_COOLDOWN_MS : MISSING_LOOKUP_COOLDOWN_MS;
+        setCooldown(id, missingCooldownMs, lookupError, { isFailure: true });
         throw lookupError;
     }
 }

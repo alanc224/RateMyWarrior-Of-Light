@@ -6,6 +6,7 @@ import {
   normalizeCharacter,
   sortPlayersByRating,
 } from './character';
+import { getSavedWorld, saveSelectedWorld, subscribeSelectedWorld } from './worldStorage';
 import { buildSearchPath } from './searchPath';
 import { clampPage, parsePageParam, MAX_SEARCH_PAGE } from './pagination';
 import { isSafeRedirectPath, readHomeState } from '../types/navigation';
@@ -205,5 +206,25 @@ describe('parseCharacterIdInput', () => {
     expect(parseCharacterIdInput('01234')).toBeNull();
     expect(parseCharacterIdInput('Shin Sakura')).toBeNull();
     expect(parseCharacterIdInput('')).toBeNull();
+  });
+});
+
+describe('worldStorage', () => {
+  it('saves valid worlds, ignores invalid ones, and notifies subscribers', () => {
+    window.localStorage.clear();
+    expect(getSavedWorld()).toBe('');
+
+    const seen: string[] = [];
+    const unsubscribe = subscribeSelectedWorld((w) => seen.push(w));
+
+    saveSelectedWorld('faerie');
+    expect(getSavedWorld()).toBe('Faerie');
+    expect(seen).toEqual(['Faerie']);
+
+    window.localStorage.setItem('rmwol:selectedWorld', 'NotARealWorld');
+    expect(getSavedWorld()).toBe('');
+
+    unsubscribe();
+    window.localStorage.clear();
   });
 });

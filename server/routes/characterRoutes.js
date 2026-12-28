@@ -5,7 +5,7 @@ const {
     globalLodestoneMissLimiter,
     runLimiter
 } = require('../middleware/rateLimits');
-const { fetchProxyJson, ProxyHttpError } = require('../services/proxy');
+const { fetchProxyJson, ProxyHttpError, formatBlockedMessage, getBlockRemainingSeconds } = require('../services/proxy');
 const { upsertSearchCharacters, findStoredExactCharacter, searchStoredCharacters } = require('../services/characters');
 const { isValidSearchName, normalizeValidWorld } = require('../utils/validation');
 const { logger } = require('../utils/logger');
@@ -65,17 +65,22 @@ async function fetchSearchResults(cacheKey, name, world, page) {
     });
     const payload = normalizeProxyResponse(data, page);
     setCachedSearch(cacheKey, payload);
-    // Persist search page and characters in MongoDB in the background (0 extra Lodestone requests)
+    // Persist the filtered search page, while seeding MongoDB with ALL valid characters parsed on
+    // the Lodestone page (up to 50) at zero extra Lodestone cost.
+    const discovered =
+        Array.isArray(data?.discovered) && data.discovered.length > 0 ? data.discovered : payload.results;
     void persistCachedSearch(cacheKey, payload);
-    void upsertSearchCharacters(payload.results);
+    void upsertSearchCharacters(discovered);
     return payload;
 }
 
 function sendSearchError(res, error) {
     if (error.code === 'LODESTONE_BLOCKED') {
+        const retryAfterSeconds = getBlockRemainingSeconds() || error.retryAfterSeconds || 0;
         return res.status(503).json({
-            error: 'The Lodestone is currently blocking character searches from this site. Please try again later.',
-            code: 'LODESTONE_BLOCKED'
+            error: formatBlockedMessage('character searches', retryAfterSeconds),
+            code: 'LODESTONE_BLOCKED',
+            ...(retryAfterSeconds > 0 ? { retryAfterSeconds } : {})
         });
     }
     if (error.status === 429) {
@@ -128,7 +133,7 @@ router.get('/', searchLimiter, async (req, res) => {
 
     if (!characterName || characterName.length > MAX_NAME_LENGTH || !isValidSearchName(characterName)) {
         return res.status(400).json({
-            error: 'Use 1 or 2 FFXIV character name words (letters, apostrophes, or hyphens, up to 15 characters each).'
+            error: 'Use 1 or 2 FFXIV character name words (2–15 characters each: letters, apostrophes, or hyphens).'
         });
     }
     if (!rawWorld || rawWorld.length > MAX_WORLD_LENGTH) {

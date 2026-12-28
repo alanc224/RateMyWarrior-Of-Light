@@ -29,6 +29,17 @@ export interface CharacterSuggestion {
   reviewCount?: number;
 }
 
+export interface RecentPlayer {
+  id: string;
+  name: string;
+  server: string;
+  portrait: string;
+  updatedAt?: string;
+  rating: number;
+  reviewCount: number;
+  lastReviewedAt: string | null;
+}
+
 export interface ApiReview {
   id: string;
   character_id: string;
@@ -96,6 +107,9 @@ export interface AdminStats {
   apiGateStatus: 'ONLINE' | 'DEGRADED' | 'OFFLINE' | 'RATE_LIMITED' | 'BLOCKED';
   cacheHitRate: number;
   openReports: number;
+  blockRemainingSeconds?: number;
+  blockPauses?: number;
+  lastBlockDurationSec?: number | null;
 }
 
 export type SearchSource = 'local' | 'lodestone';
@@ -242,6 +256,31 @@ export async function suggestCharacters(
   return data
     .filter(isSuggestion)
     .map((s) => ({ ...s, portrait: typeof s.portrait === 'string' ? s.portrait : '' }));
+}
+
+// Fast DB-only recently reviewed characters for the homepage (zero Lodestone calls)
+export async function fetchRecentPlayers(signal?: AbortSignal): Promise<RecentPlayer[]> {
+  const data = await apiRequest('/api/players/recent', {
+    signal,
+    fallbackError: 'Failed to load recently reviewed players.',
+  });
+  if (!Array.isArray(data)) return [];
+  return data.filter(isSuggestion).map((item) => {
+    const rec = item as unknown as Record<string, unknown>;
+    return {
+      id: item.id,
+      name: item.name,
+      server: item.server,
+      portrait: typeof item.portrait === 'string' ? item.portrait : '',
+      ...(typeof rec.updatedAt === 'string' && rec.updatedAt ? { updatedAt: rec.updatedAt } : {}),
+      rating: typeof rec.rating === 'number' && Number.isFinite(rec.rating) ? rec.rating : 0,
+      reviewCount:
+        typeof rec.reviewCount === 'number' && Number.isFinite(rec.reviewCount)
+          ? rec.reviewCount
+          : 0,
+      lastReviewedAt: typeof rec.lastReviewedAt === 'string' ? rec.lastReviewedAt : null,
+    };
+  });
 }
 
 function isCharacterRating(value: unknown): value is CharacterRating {
@@ -726,5 +765,12 @@ export async function fetchAdminStats(token: string, signal?: AbortSignal): Prom
     apiGateStatus: data.apiGateStatus as AdminStats['apiGateStatus'],
     cacheHitRate: data.cacheHitRate,
     openReports: data.openReports,
+    ...(isFiniteNonNegativeNumber(data.blockRemainingSeconds)
+      ? { blockRemainingSeconds: data.blockRemainingSeconds }
+      : {}),
+    ...(isFiniteNonNegativeNumber(data.blockPauses) ? { blockPauses: data.blockPauses } : {}),
+    ...(data.lastBlockDurationSec === null || isFiniteNonNegativeNumber(data.lastBlockDurationSec)
+      ? { lastBlockDurationSec: data.lastBlockDurationSec }
+      : {}),
   };
 }

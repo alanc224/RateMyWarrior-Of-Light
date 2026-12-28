@@ -10,6 +10,7 @@ import { lookupCharacterById } from '../../services/api';
 import type { CharacterSuggestion } from '../../services/api';
 import { isAbortError } from '../../services/http';
 import { parseCharacterIdInput } from '../../utils/character';
+import { getSavedWorld, saveSelectedWorld, subscribeSelectedWorld } from '../../utils/worldStorage';
 import { queryKeys } from '../../queryClient';
 import { buildSearchPath } from '../../utils/searchPath';
 
@@ -19,13 +20,17 @@ const Header = () => {
   const [searchMode, setSearchMode] = useState<'name' | 'id'>('name');
   const [searchName, setSearchName] = useState('');
   const [searchId, setSearchId] = useState('');
-  const [searchWorld, setSearchWorld] = useState('');
+  const [searchWorld, setSearchWorld] = useState<string>(() => getSavedWorld());
   const [idError, setIdError] = useState<string | null>(null);
   const [isLookingUpId, setIsLookingUpId] = useState(false);
   const [isMobileSearchActive, setIsMobileSearchActive] = useState(false);
   const mobileTriggerRef = useRef<HTMLButtonElement>(null);
   const restoreMobileFocusRef = useRef(false);
   const idLookupControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return subscribeSelectedWorld(setSearchWorld);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -160,9 +165,10 @@ const Header = () => {
         value={searchName}
         onChange={setSearchName}
         world={searchWorld}
+        disabled={!searchWorld.trim()}
         onSubmit={handleSearch}
         onSelectSuggestion={handleSelectSuggestion}
-        placeholder="Character name..."
+        placeholder={searchWorld.trim() ? 'Character name...' : 'Select a world first...'}
         ariaLabel="Character name"
         wrapperClassName="header-search-field"
         inputClassName="header-input"
@@ -199,6 +205,7 @@ const Header = () => {
       value={searchWorld}
       onChange={(world) => {
         setSearchWorld(world);
+        saveSelectedWorld(world);
         if (idError) setIdError(null);
       }}
       placeholder="Select world..."
@@ -232,8 +239,8 @@ const Header = () => {
         <>
           <div className="header-search-container desktop-only" role="search">
             {modeToggle}
-            {searchInput()}
             {searchMode === 'name' && worldPicker}
+            {searchInput()}
             {searchButton}
           </div>
 

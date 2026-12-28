@@ -2,7 +2,10 @@ package ffxivapi
 
 import "strings"
 
-const maxSearchWordLength = 15
+const (
+	minSearchWordLength = 2
+	maxSearchWordLength = 15
+)
 
 // Official FFXIV worlds across North America, Europe, Japan, and Oceania.
 var validWorlds = func() map[string]string {
@@ -77,7 +80,7 @@ func IsValidSearchName(raw string) bool {
 		return false
 	}
 	for _, word := range parts {
-		if len(word) == 0 || len(word) > maxSearchWordLength {
+		if len(word) < minSearchWordLength || len(word) > maxSearchWordLength {
 			return false
 		}
 		hasLetter := false

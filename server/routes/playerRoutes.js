@@ -27,6 +27,12 @@ const MAX_SUGGEST_QUERY_LENGTH = 40;
 const MAX_WORLD_LENGTH = 30;
 const SUGGEST_LIMIT = 8;
 const SUGGEST_CANDIDATE_LIMIT = 200;
+const RECENT_PLAYERS_LIMIT = 6;
+const RECENT_PLAYERS_SCAN_LIMIT = 120;
+const RECENT_PLAYERS_CACHE_MS = 60 * 1000;
+
+let cachedRecentPlayers = null;
+let cachedRecentPlayersAt = 0;
 
 const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -222,6 +228,67 @@ router.get('/suggest', suggestLimiter, async (req, res) => {
     );
 });
 
+// Recently reviewed characters from MongoDB (cached 60s, zero Lodestone requests)
+router.get('/recent', characterLookupLimiter, async (req, res) => {
+    if (cachedRecentPlayers && Date.now() - cachedRecentPlayersAt < RECENT_PLAYERS_CACHE_MS) {
+        return res.json(cachedRecentPlayers);
+    }
+
+    const recentReviews = await Review.find({}, 'character_id character_name server date')
+        .sort({ date: -1, _id: -1 })
+        .limit(RECENT_PLAYERS_SCAN_LIMIT)
+        .lean();
+
+    const ordered = [];
+    const seen = new Set();
+    for (const review of recentReviews) {
+        const id = String(review.character_id || '').trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        ordered.push({
+            id,
+            fallbackName: review.character_name || 'Unknown Player',
+            fallbackServer: review.server || 'Unknown Server',
+            lastReviewedAt: review.date || null
+        });
+        if (ordered.length >= RECENT_PLAYERS_LIMIT) break;
+    }
+
+    if (ordered.length === 0) {
+        cachedRecentPlayers = [];
+        cachedRecentPlayersAt = Date.now();
+        return res.json([]);
+    }
+
+    const ids = ordered.map((item) => item.id);
+    const [charDocs, ratingDocs] = await Promise.all([
+        Character.find({ _id: { $in: ids } }, '_id name server portrait updatedAt').lean(),
+        aggregateRatingsByIds(ids)
+    ]);
+
+    const charById = new Map(charDocs.map((c) => [c._id, c]));
+    const ratingById = new Map(ratingDocs.map((r) => [r.characterId, r]));
+
+    const payload = ordered.map((item) => {
+        const char = charById.get(item.id);
+        const stats = ratingById.get(item.id);
+        return {
+            id: item.id,
+            name: char?.name || item.fallbackName,
+            server: char?.server || item.fallbackServer,
+            portrait: char?.portrait || '',
+            ...(char?.updatedAt ? { updatedAt: char.updatedAt } : {}),
+            rating: stats?.rating || 0,
+            reviewCount: stats?.reviewCount || 0,
+            lastReviewedAt: item.lastReviewedAt
+        };
+    });
+
+    cachedRecentPlayers = payload;
+    cachedRecentPlayersAt = Date.now();
+    res.json(payload);
+});
+
 // Average rating and review count for many characters at once (search results page)
 router.post('/ratings/bulk', bulkRatingsLimiter, async (req, res) => {
     const { ids } = req.body || {};
@@ -309,5 +376,9 @@ router.get('/:id', characterLookupLimiter, async (req, res) => {
 router.buildIndexedSuggestionQuery = buildIndexedSuggestionQuery;
 router.buildSuggestionQuery = buildSuggestionQuery;
 router.sortSuggestions = sortSuggestions;
+router.clearRecentPlayersCache = () => {
+    cachedRecentPlayers = null;
+    cachedRecentPlayersAt = 0;
+};
 
 module.exports = router;

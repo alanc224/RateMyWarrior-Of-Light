@@ -11,16 +11,34 @@ let cachedProxyStatus = 'ONLINE';
 let lastHealthCheckAt = 0;
 let inFlightHealthCheck = null;
 let localBlockedUntil = 0;
+let localBlockStartedAt = 0;
+let localBlockPauses = 0;
+let lastBlockDurationSec = null;
 let hydratedBlockFromDb = false;
 let inFlightBlockHydration = null;
 
 class ProxyHttpError extends Error {
-    constructor(message, status, code = null) {
+    constructor(message, status, code = null, retryAfterSeconds = null) {
         super(message);
         this.status = status;
         // 'LODESTONE_BLOCKED' when the Lodestone answered with a bot challenge (never auto-retry)
         this.code = code;
+        this.retryAfterSeconds = retryAfterSeconds;
     }
+}
+
+function getBlockRemainingSeconds() {
+    const remainingMs = localBlockedUntil - Date.now();
+    return remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
+}
+
+function formatBlockedMessage(actionLabel, retryAfterSeconds) {
+    const base = `The Lodestone is currently blocking ${actionLabel} from this site.`;
+    if (typeof retryAfterSeconds === 'number' && retryAfterSeconds > 0) {
+        const mins = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+        return `${base} Try again in about ${mins} ${mins === 1 ? 'minute' : 'minutes'}.`;
+    }
+    return `${base} Please try again later.`;
 }
 
 // Releases the underlying socket when a response body is not going to be read
@@ -49,14 +67,17 @@ function parseBlockPauseMs(response) {
     return DEFAULT_BLOCK_PAUSE_MS;
 }
 
-// Loads any active block pause from MongoDB once per process so a scraper or API restart doesn't
-// poke the Lodestone while a block is still active.
+// Loads any active block pause and duration metrics from MongoDB once per process so a scraper or
+// API restart doesn't poke the Lodestone while a block is still active or lose block start timing.
 async function hydrateBlockState() {
     if (hydratedBlockFromDb || mongoose.connection.readyState !== 1) return;
     if (!inFlightBlockHydration) {
         inFlightBlockHydration = (async () => {
             try {
-                const doc = await StatsModel.findOne({}, 'lodestoneBlockedUntil').lean();
+                const doc = await StatsModel.findOne(
+                    {},
+                    'lodestoneBlockedUntil lodestoneBlockStartedAt lodestoneBlockPauses lastBlockDurationSec'
+                ).lean();
                 hydratedBlockFromDb = true;
                 if (doc?.lodestoneBlockedUntil) {
                     const untilMs = new Date(doc.lodestoneBlockedUntil).getTime();
@@ -68,6 +89,18 @@ async function hydrateBlockState() {
                         lastHealthCheckAt = Date.now();
                     }
                 }
+                if (doc?.lodestoneBlockStartedAt && !localBlockStartedAt) {
+                    const startedMs = new Date(doc.lodestoneBlockStartedAt).getTime();
+                    if (Number.isFinite(startedMs) && startedMs > 0) {
+                        localBlockStartedAt = startedMs;
+                    }
+                }
+                if (typeof doc?.lodestoneBlockPauses === 'number' && doc.lodestoneBlockPauses > localBlockPauses) {
+                    localBlockPauses = doc.lodestoneBlockPauses;
+                }
+                if (typeof doc?.lastBlockDurationSec === 'number' && lastBlockDurationSec === null) {
+                    lastBlockDurationSec = doc.lastBlockDurationSec;
+                }
             } catch (error) {
                 logger.error('hydrate_block_state_failed', { error: error.message });
             } finally {
@@ -78,19 +111,75 @@ async function hydrateBlockState() {
     await inFlightBlockHydration;
 }
 
-function recordLodestoneBlock(pauseMs = DEFAULT_BLOCK_PAUSE_MS) {
-    const until = Math.max(localBlockedUntil, Date.now() + pauseMs);
+function recordLodestoneBlock(pauseMs = DEFAULT_BLOCK_PAUSE_MS, { isNewUpstreamBlock = false } = {}) {
+    const now = Date.now();
+    const until = Math.max(localBlockedUntil, now + pauseMs);
+    const pauseSeconds = Math.max(1, Math.ceil((until - now) / 1000));
     localBlockedUntil = until;
     hydratedBlockFromDb = true;
     cachedProxyStatus = 'BLOCKED';
-    lastHealthCheckAt = Date.now();
+    lastHealthCheckAt = now;
+
+    if (isNewUpstreamBlock) {
+        if (!localBlockStartedAt) {
+            localBlockStartedAt = now;
+            localBlockPauses = 1;
+            logger.warn('lodestone_block_started', { pauseSeconds });
+        } else {
+            localBlockPauses += 1;
+            logger.warn('lodestone_block_continued', {
+                elapsedSeconds: Math.max(1, Math.round((now - localBlockStartedAt) / 1000)),
+                pauses: localBlockPauses,
+                pauseSeconds
+            });
+        }
+    }
 
     if (mongoose.connection.readyState === 1) {
-        StatsModel.findOneAndUpdate({}, { $max: { lodestoneBlockedUntil: new Date(until) } }, { upsert: true }).catch(
-            (error) => {
-                logger.error('persist_block_state_failed', { error: error.message });
-            }
-        );
+        const update = {
+            $max: { lodestoneBlockedUntil: new Date(until) }
+        };
+        if (localBlockStartedAt) {
+            update.$set = {
+                lodestoneBlockStartedAt: new Date(localBlockStartedAt),
+                lodestoneBlockPauses: localBlockPauses
+            };
+        }
+        StatsModel.findOneAndUpdate({}, update, { upsert: true }).catch((error) => {
+            logger.error('persist_block_state_failed', { error: error.message });
+        });
+    }
+}
+
+function recordLodestoneRecovery() {
+    if (!localBlockStartedAt && localBlockedUntil === 0) return;
+    const now = Date.now();
+    const durationSeconds = localBlockStartedAt ? Math.max(1, Math.round((now - localBlockStartedAt) / 1000)) : null;
+    const pauses = localBlockPauses || 1;
+
+    if (durationSeconds !== null) {
+        lastBlockDurationSec = durationSeconds;
+        logger.info('lodestone_block_recovered', { durationSeconds, pauses });
+    }
+
+    localBlockedUntil = 0;
+    localBlockStartedAt = 0;
+    localBlockPauses = 0;
+    cachedProxyStatus = 'ONLINE';
+    lastHealthCheckAt = now;
+
+    if (mongoose.connection.readyState === 1) {
+        const $set = {
+            lodestoneBlockedUntil: null,
+            lodestoneBlockStartedAt: null,
+            lodestoneBlockPauses: 0
+        };
+        if (durationSeconds !== null) {
+            $set.lastBlockDurationSec = durationSeconds;
+        }
+        StatsModel.findOneAndUpdate({}, { $set }, { upsert: true }).catch((error) => {
+            logger.error('persist_block_recovery_failed', { error: error.message });
+        });
     }
 }
 
@@ -101,8 +190,9 @@ async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
     }
 
     await hydrateBlockState();
-    if (Date.now() < localBlockedUntil) {
-        throw new ProxyHttpError('Lodestone blocked the proxy request.', 503, 'LODESTONE_BLOCKED');
+    const remainingSec = getBlockRemainingSeconds();
+    if (remainingSec > 0) {
+        throw new ProxyHttpError('Lodestone blocked the proxy request.', 503, 'LODESTONE_BLOCKED', remainingSec);
     }
 
     const url = new URL(`${base}${path.startsWith('/') ? path : `/${path}`}`);
@@ -123,14 +213,17 @@ async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
         await discardBody(response);
         const blocked = response.headers.get('x-lodestone-blocked') === '1';
         if (blocked) {
-            recordLodestoneBlock(parseBlockPauseMs(response));
+            recordLodestoneBlock(parseBlockPauseMs(response), { isNewUpstreamBlock: true });
         }
         throw new ProxyHttpError(
             blocked ? 'Lodestone blocked the proxy request.' : `Proxy responded with HTTP ${response.status}`,
             response.status,
-            blocked ? 'LODESTONE_BLOCKED' : null
+            blocked ? 'LODESTONE_BLOCKED' : null,
+            blocked ? getBlockRemainingSeconds() : null
         );
     }
+
+    recordLodestoneRecovery();
 
     try {
         return await response.json();
@@ -213,10 +306,21 @@ function startProxyKeepAlive() {
 
 function resetProxyBlockState() {
     localBlockedUntil = 0;
+    localBlockStartedAt = 0;
+    localBlockPauses = 0;
+    lastBlockDurationSec = null;
     hydratedBlockFromDb = false;
     inFlightBlockHydration = null;
     cachedProxyStatus = 'ONLINE';
     lastHealthCheckAt = 0;
+}
+
+function getBlockMetrics() {
+    return {
+        blockRemainingSeconds: getBlockRemainingSeconds(),
+        blockPauses: localBlockPauses,
+        lastBlockDurationSec
+    };
 }
 
 module.exports = {
@@ -227,6 +331,9 @@ module.exports = {
     probeProxyHealth,
     checkProxyHealth,
     startProxyKeepAlive,
+    formatBlockedMessage,
+    getBlockRemainingSeconds,
+    getBlockMetrics,
     getLodestoneBlockedUntil: () => localBlockedUntil,
     resetProxyBlockState
 };

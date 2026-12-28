@@ -33,6 +33,7 @@ interface CharacterSearchInputProps {
   wrapperClassName?: string;
   inputClassName?: string;
   focusOnMount?: boolean;
+  disabled?: boolean;
 }
 
 export default function CharacterSearchInput({
@@ -47,6 +48,7 @@ export default function CharacterSearchInput({
   wrapperClassName = '',
   inputClassName = '',
   focusOnMount = false,
+  disabled = false,
 }: CharacterSearchInputProps) {
   const listboxId = useId();
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -65,10 +67,10 @@ export default function CharacterSearchInput({
   const [failedPortraits, setFailedPortraits] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
-    if (focusOnMount) {
+    if (focusOnMount && !disabled) {
       inputRef.current?.focus();
     }
-  }, [focusOnMount]);
+  }, [focusOnMount, disabled]);
 
   const cancelPendingSuggestions = () => {
     if (debounceTimerRef.current !== null) {
@@ -82,7 +84,7 @@ export default function CharacterSearchInput({
   // Debounced DB lookup only when input text or selected world changes (never on blur/focus)
   useEffect(() => {
     const trimmed = value.trim();
-    if (trimmed.length < 2) {
+    if (disabled || trimmed.length < 2) {
       suggestionsKeyRef.current = null;
       setSuggestions([]);
       setIsOpen(false);
@@ -132,7 +134,7 @@ export default function CharacterSearchInput({
       if (debounceTimerRef.current === timer) debounceTimerRef.current = null;
       if (requestControllerRef.current === controller) requestControllerRef.current = null;
     };
-  }, [value, world]);
+  }, [value, world, disabled]);
 
   // Close dropdown when clicking outside (listener attached only while open)
   useEffect(() => {
@@ -208,7 +210,7 @@ export default function CharacterSearchInput({
     }
   };
 
-  const showDropdown = isOpen && suggestions.length > 0;
+  const showDropdown = !disabled && isOpen && suggestions.length > 0;
   const activeOptionId =
     showDropdown && activeIndex >= 0 ? `${listboxId}-opt-${activeIndex}` : undefined;
 
@@ -229,6 +231,7 @@ export default function CharacterSearchInput({
         maxLength={MAX_NAME_LENGTH}
         placeholder={placeholder}
         className={inputClassName}
+        disabled={disabled}
         value={value}
         onFocus={() => {
           isFocusedRef.current = true;

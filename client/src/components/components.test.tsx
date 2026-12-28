@@ -373,6 +373,27 @@ describe('CharacterSearchInput', () => {
     });
     expect(onSubmit).not.toHaveBeenCalled();
   });
+
+  it('disables input and skips suggestion fetches when disabled', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    render(
+      <CharacterSearchInput
+        value="Shin"
+        onChange={vi.fn()}
+        world=""
+        disabled
+        placeholder="Select a world first..."
+        onSubmit={vi.fn()}
+        onSelectSuggestion={vi.fn()}
+      />
+    );
+
+    const input = screen.getByRole('combobox');
+    expect(input).toBeDisabled();
+    expect(input).toHaveAttribute('placeholder', 'Select a world first...');
+    await new Promise((r) => setTimeout(r, 250));
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe('BarChart', () => {

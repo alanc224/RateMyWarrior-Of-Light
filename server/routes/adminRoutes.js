@@ -4,7 +4,7 @@ const { clerkClient } = require('@clerk/express');
 const ReportModel = require('../models/report');
 const ReviewModel = require('../models/reviews');
 const StatsModel = require('../models/stats');
-const { checkProxyHealth } = require('../services/proxy');
+const { checkProxyHealth, getBlockMetrics } = require('../services/proxy');
 const { flushStats, getPendingStats } = require('../services/searchCache');
 
 // Every route here is mounted behind requireRole('admin')
@@ -50,13 +50,18 @@ router.get('/stats', async (req, res) => {
     const totalLookups = (persisted.totalLookups || 0) + pending.totalLookups;
     const cacheHits = (persisted.cacheHits || 0) + pending.cacheHits;
 
+    const blockMetrics = getBlockMetrics();
+
     res.json({
         totalUsers: userCount,
         characterLookups: totalLookups,
         totalReviews,
         apiGateStatus,
         cacheHitRate: Number(((cacheHits / (totalLookups || 1)) * 100).toFixed(1)),
-        openReports
+        openReports,
+        blockRemainingSeconds: blockMetrics.blockRemainingSeconds,
+        blockPauses: blockMetrics.blockPauses,
+        lastBlockDurationSec: blockMetrics.lastBlockDurationSec
     });
 });
 

@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { fetchAdminStats } from '../../services/api';
 import type { AdminStats } from '../../services/api';
@@ -6,9 +7,20 @@ import { useDocumentTitle } from '../../hooks/useDocumentTitle';
 import { queryKeys } from '../../queryClient';
 import './AdminDashboardPage.css';
 
+function formatDuration(totalSeconds: number): string {
+  const secs = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(secs / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  const remSecs = secs % 60;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  if (mins > 0) return `${mins}m ${remSecs}s`;
+  return `${remSecs}s`;
+}
+
 export default function AdminDashboardPage() {
   useDocumentTitle('Admin Dashboard');
   const { userId, getApiToken } = useApiToken();
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const statsQuery = useQuery<AdminStats>({
     queryKey: queryKeys.adminStats(userId ?? ''),
@@ -22,6 +34,21 @@ export default function AdminDashboardPage() {
       return fetchAdminStats(token, signal);
     },
   });
+
+  const blockRemainingBase = statsQuery.data?.blockRemainingSeconds ?? 0;
+  const blockTargetMs =
+    blockRemainingBase > 0 && statsQuery.dataUpdatedAt > 0
+      ? statsQuery.dataUpdatedAt + blockRemainingBase * 1000
+      : 0;
+  const liveRemainingSec =
+    blockTargetMs > 0 ? Math.max(0, Math.ceil((blockTargetMs - nowMs) / 1000)) : 0;
+  const hasLiveCountdown = liveRemainingSec > 0;
+
+  useEffect(() => {
+    if (!hasLiveCountdown) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasLiveCountdown]);
 
   if (statsQuery.isPending) {
     return (
@@ -87,6 +114,17 @@ export default function AdminDashboardPage() {
           <p className={`stat-card__value status-${gateStatus.toLowerCase().replace('_', '-')}`}>
             {gateStatus === 'RATE_LIMITED' ? 'RATE LIMITED' : gateStatus}
           </p>
+          {gateStatus === 'BLOCKED' && liveRemainingSec > 0 && (
+            <p className="stat-card__subtext" role="status">
+              Next attempt in {formatDuration(liveRemainingSec)}
+              {stats.blockPauses && stats.blockPauses > 1 ? ` (pause #${stats.blockPauses})` : ''}
+            </p>
+          )}
+          {typeof stats.lastBlockDurationSec === 'number' && stats.lastBlockDurationSec > 0 && (
+            <p className="stat-card__subtext">
+              Last block cleared in {formatDuration(stats.lastBlockDurationSec)}
+            </p>
+          )}
         </div>
         <div className="stat-card">
           <span>Lookup Cache Hit Rate</span>

@@ -29,17 +29,42 @@ async function readJsonLoose(response: Response): Promise<unknown> {
   }
 }
 
-// Extracts the server's { error, code } from a failed response, falling back to the given message
+function formatGenericBlockedMessage(retryAfterSeconds?: number): string {
+  if (
+    typeof retryAfterSeconds === 'number' &&
+    Number.isFinite(retryAfterSeconds) &&
+    retryAfterSeconds > 0
+  ) {
+    const mins = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+    return `A server error occurred. Please try again in about ${mins} ${mins === 1 ? 'minute' : 'minutes'}.`;
+  }
+  return 'A server error occurred. Please try again later.';
+}
+
+// Extracts the server's { error, code, retryAfterSeconds } from a failed response, falling back to
+// the given message. Replaces internal LODESTONE_BLOCKED text with a generic server error for users
+// while preserving the error code so callers can adjust UI controls accordingly.
 async function readErrorBody(
   response: Response,
   fallback: string
 ): Promise<{ message: string; code?: string }> {
   const body = await readJsonLoose(response);
   const record =
-    typeof body === 'object' && body !== null ? (body as { error?: unknown; code?: unknown }) : {};
+    typeof body === 'object' && body !== null
+      ? (body as { error?: unknown; code?: unknown; retryAfterSeconds?: unknown })
+      : {};
+  const code = typeof record.code === 'string' ? record.code : undefined;
+  if (code === 'LODESTONE_BLOCKED') {
+    const retryAfterSeconds =
+      typeof record.retryAfterSeconds === 'number' ? record.retryAfterSeconds : undefined;
+    return {
+      message: formatGenericBlockedMessage(retryAfterSeconds),
+      code,
+    };
+  }
   return {
     message: typeof record.error === 'string' ? record.error : fallback,
-    code: typeof record.code === 'string' ? record.code : undefined,
+    code,
   };
 }
 

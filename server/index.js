@@ -96,7 +96,11 @@ app.use((err, req, res, next) => {
         return res.status(413).json({ error: 'Request payload is too large.' });
     }
     if (err?.expose && Number.isInteger(err.status) && err.status >= 400 && err.status < 600) {
-        return res.status(err.status).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
+        return res.status(err.status).json({
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.retryAfterSeconds ? { retryAfterSeconds: err.retryAfterSeconds } : {})
+        });
     }
     logger.error('unhandled_server_error', {
         requestId: req.id,

@@ -1,15 +1,18 @@
 import { useState, useEffect, useRef } from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
-import { useQueryClient } from '@tanstack/react-query';
+import { Link, useNavigate, useLocation } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { SignedOut, useClerk } from '@clerk/clerk-react';
 import WorldSelector from '../../components/WorldSelector/WorldSelector';
 import CharacterSearchInput from '../../components/CharacterSearchInput/CharacterSearchInput';
 import AccountButtons from '../../components/AccountButtons/AccountButtons';
 import FeedbackBanner from '../../components/FeedbackBanner/FeedbackBanner';
-import { lookupCharacterById } from '../../services/api';
-import type { CharacterSuggestion } from '../../services/api';
+import { fetchRecentPlayers, lookupCharacterById } from '../../services/api';
+import type { CharacterSuggestion, RecentPlayer } from '../../services/api';
 import { isAbortError } from '../../services/http';
 import { parseCharacterIdInput } from '../../utils/character';
+import { formatDate } from '../../utils/date';
+import { getSavedWorld, saveSelectedWorld, subscribeSelectedWorld } from '../../utils/worldStorage';
+import { loadDetailedPage, prefetchRoute } from '../../routes/lazyPages';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
 import { queryKeys } from '../../queryClient';
 import { readHomeState } from '../../types/navigation';
@@ -21,22 +24,36 @@ import Icon3 from '../../assets/homepage/ctp-icon3.webp';
 import './Home.css';
 import { buildSearchPath } from '../../utils/searchPath';
 
+const prefetchDetailedPage = () => prefetchRoute(loadDetailedPage);
+
 function Home() {
   useDocumentTitle();
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
   const [searchMode, setSearchMode] = useState<'name' | 'id'>('name');
-  const [selectedWorld, setSelectedWorld] = useState('');
+  const [selectedWorld, setSelectedWorld] = useState<string>(() => getSavedWorld());
   const [characterName, setCharacterName] = useState('');
   const [nameSearchError, setNameSearchError] = useState<string | null>(null);
   const [characterIdInput, setCharacterIdInput] = useState('');
   const [idLookupError, setIdLookupError] = useState<string | null>(null);
   const [isLookingUpId, setIsLookingUpId] = useState(false);
   const [accessNotice, setAccessNotice] = useState<string | null>(null);
+  const [failedRecentPortraits, setFailedRecentPortraits] = useState<Set<string>>(() => new Set());
   const idLookupControllerRef = useRef<AbortController | null>(null);
 
   const { openSignUp, openSignIn } = useClerk();
+
+  const recentPlayersQuery = useQuery<RecentPlayer[]>({
+    queryKey: queryKeys.recentPlayers(),
+    staleTime: 2 * 60 * 1000,
+    queryFn: ({ signal }) => fetchRecentPlayers(signal),
+  });
+  const recentPlayers = recentPlayersQuery.data ?? [];
+
+  useEffect(() => {
+    return subscribeSelectedWorld(setSelectedWorld);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -174,7 +191,7 @@ function Home() {
             <>
               <div className="search-step">
                 <span id="home-world-label" className="search-label">
-                  Select World
+                  Select World <span className="search-label__required">(Required)</span>
                 </span>
                 <WorldSelector
                   id="home-world-trigger"
@@ -182,6 +199,7 @@ function Home() {
                   value={selectedWorld}
                   onChange={(world) => {
                     setSelectedWorld(world);
+                    saveSelectedWorld(world);
                     if (nameSearchError) setNameSearchError(null);
                   }}
                   placeholder="Select a world..."
@@ -200,9 +218,12 @@ function Home() {
                     if (nameSearchError) setNameSearchError(null);
                   }}
                   world={selectedWorld}
+                  disabled={!selectedWorld.trim()}
                   onSubmit={handleSearch}
                   onSelectSuggestion={handleSelectSuggestion}
-                  placeholder="Enter character name..."
+                  placeholder={
+                    selectedWorld.trim() ? 'Enter character name...' : 'Select a world first...'
+                  }
                   inputClassName="character-input"
                 />
                 {nameSearchError && (
@@ -267,6 +288,70 @@ function Home() {
             </>
           )}
         </section>
+
+        {recentPlayers.length > 0 && (
+          <section className="home-recent" aria-labelledby="home-recent-heading">
+            <h2 id="home-recent-heading">Recently Reviewed Warriors</h2>
+            <p className="home-recent__subtitle">
+              Browse players already rated by the community — instant lookup.
+            </p>
+            <div className="home-recent__grid">
+              {recentPlayers.map((player) => {
+                const showPortrait =
+                  Boolean(player.portrait) && !failedRecentPortraits.has(player.id);
+                return (
+                  <Link
+                    key={player.id}
+                    to={`/detailpage/${encodeURIComponent(player.id)}`}
+                    state={player}
+                    className="home-recent__card"
+                    onMouseEnter={prefetchDetailedPage}
+                    onFocus={prefetchDetailedPage}
+                  >
+                    {showPortrait ? (
+                      <img
+                        src={player.portrait}
+                        alt=""
+                        width={52}
+                        height={52}
+                        loading="lazy"
+                        decoding="async"
+                        className="home-recent__avatar"
+                        onError={() =>
+                          setFailedRecentPortraits((prev) => {
+                            const next = new Set(prev);
+                            next.add(player.id);
+                            return next;
+                          })
+                        }
+                      />
+                    ) : (
+                      <span className="home-recent__avatar-fallback" aria-hidden="true">
+                        {player.name.charAt(0).toUpperCase()}
+                      </span>
+                    )}
+                    <div className="home-recent__info">
+                      <span className="home-recent__name">{player.name}</span>
+                      <span className="home-recent__server">{player.server}</span>
+                      {player.lastReviewedAt && (
+                        <span className="home-recent__date">
+                          Reviewed {formatDate(player.lastReviewedAt)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="home-recent__score">
+                      <span className="home-recent__star" aria-hidden="true">
+                        ★
+                      </span>
+                      <span>{player.rating.toFixed(1)}</span>
+                      <span className="home-recent__count">({player.reviewCount})</span>
+                    </div>
+                  </Link>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         <section className="home-more-info">
           <h2>
