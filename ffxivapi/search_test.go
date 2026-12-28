@@ -74,7 +74,7 @@ func TestMatchesNameQuery(t *testing.T) {
 	}
 }
 
-func TestSearchPageQuotedFirstRankingAndFallback(t *testing.T) {
+func TestSearchPageQuotedSingleRequestNoFallback(t *testing.T) {
 	quotedHTML := `
 	<html><body>
 		<li class="btn__pager__current">Page 1 of 1</li>
@@ -101,29 +101,15 @@ func TestSearchPageQuotedFirstRankingAndFallback(t *testing.T) {
 	</body></html>`
 
 	zeroHTML := `<html><body><p class="parts__zero">No results</p></body></html>`
-	unquotedFallbackHTML := `
-	<html><body>
-		<li class="btn__pager__current">Page 1 of 2</li>
-		<a class="entry__link" href="/lodestone/character/2001/">
-			<img src="https://img2.finalfantasyxiv.com/f/b1.jpg" />
-			<p class="entry__name">  Kenshin Sakura  </p>
-			<p class="entry__world">  Faerie (Aether)  </p>
-		</a>
-		<a class="entry__link" href="/lodestone/character/2002/">
-			<img src="https://img2.finalfantasyxiv.com/f/b2.jpg" />
-			<p class="entry__name">  Shin Sakura  </p>
-			<p class="entry__world">  Faerie (Aether)  </p>
-		</a>
-	</body></html>`
 
 	client := &mapLodestoneClient{
 		pages: map[string]string{
 			`/lodestone/character/?page=1&q=%22shin+sakura%22&worldname=`: quotedHTML,
 			`/lodestone/character/?page=1&q=%22shin+kura%22&worldname=`:   zeroHTML,
-			`/lodestone/character/?page=1&q=shin+kura&worldname=`:         unquotedFallbackHTML,
+			`/lodestone/character/?page=2&q=%22shin+sakura%22&worldname=`: zeroHTML,
 		},
 	}
-	api := &FFXIVAPI{Lodestone: client}
+	api := &FFXIVAPI{Lodestone: client, CacheTTL: 1e10}
 
 	// 1. Two-word search uses quoted Lodestone query (1 request), requires exact first name
 	//    (excluding "Kenshin Sakura" and "Shin-sakura Test"), and ranks exact "Shin Sakura" before "Shin Sakuraba".
@@ -141,21 +127,20 @@ func TestSearchPageQuotedFirstRankingAndFallback(t *testing.T) {
 		t.Fatalf("expected ranked order [Shin Sakura, Shin Sakuraba], got %+v", res.Results)
 	}
 
-	// 2. Interior last-name substring ("Shin kura") falls back from empty quoted search to unquoted
-	//    and still enforces exact first name ("Shin") + contains last name ("kura").
+	// 2. Empty quoted search ("Shin kura") returns empty in 1 request — never makes a second unquoted fallback call.
 	client.calls = nil
-	fallbackRes, err := api.SearchPage("Shin kura", "", 1)
+	missRes, err := api.SearchPage("Shin kura", "", 1)
 	if err != nil {
-		t.Fatalf("SearchPage fallback failed: %v", err)
+		t.Fatalf("SearchPage miss failed: %v", err)
 	}
-	if len(client.calls) != 2 {
-		t.Fatalf("expected 2 requests (quoted miss + unquoted fallback), got %d", len(client.calls))
+	if len(client.calls) != 1 {
+		t.Fatalf("expected exactly 1 request with no unquoted fallback, got %d (%v)", len(client.calls), client.calls)
 	}
-	if len(fallbackRes.Results) != 1 || fallbackRes.Results[0].Name != "Shin Sakura" {
-		t.Fatalf("expected [Shin Sakura] from fallback, got %+v", fallbackRes.Results)
+	if len(missRes.Results) != 0 {
+		t.Fatalf("expected empty results, got %+v", missRes.Results)
 	}
 
-	// 3. Requesting page 2 on a 1-page quoted search returns empty without falling back to unquoted page 2.
+	// 3. Page 2 on an already-cached 1-page quoted search short-circuits with 0 upstream calls.
 	client.calls = nil
 	p2Res, err := api.SearchPage("SHIN SAKURA", "", 2)
 	if err != nil {
@@ -164,8 +149,19 @@ func TestSearchPageQuotedFirstRankingAndFallback(t *testing.T) {
 	if len(p2Res.Results) != 0 || p2Res.TotalPages != 1 {
 		t.Fatalf("expected empty page 2 with TotalPages=1, got %+v", p2Res)
 	}
-	if len(client.calls) != 1 {
-		t.Fatalf("expected only 1 page-1 check (no unquoted fallback on page 2), got %v", client.calls)
+	if len(client.calls) != 0 {
+		t.Fatalf("expected 0 upstream calls when page 1 is cached with TotalPages=1, got %v", client.calls)
+	}
+
+	// 4. Direct page 2 request without page 1 cached makes 1 call directly for page 2 (no page 1 pre-fetch).
+	uncachedAPI := &FFXIVAPI{Lodestone: client}
+	client.calls = nil
+	p2Direct, err := uncachedAPI.SearchPage("Shin Sakura", "", 2)
+	if err != nil {
+		t.Fatalf("uncached page 2 failed: %v", err)
+	}
+	if len(p2Direct.Results) != 0 || len(client.calls) != 1 || !strings.Contains(client.calls[0], "page=2") {
+		t.Fatalf("expected single direct page 2 call, got calls=%v res=%+v", client.calls, p2Direct)
 	}
 }
 

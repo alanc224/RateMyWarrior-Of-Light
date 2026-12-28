@@ -379,3 +379,43 @@ func TestSingleflightDeduplicatesConcurrentSearchFetches(t *testing.T) {
 		t.Fatalf("expected cache hit after singleflight (1 call total), got %d", got)
 	}
 }
+
+func TestCharacterFreshContextBypassesAndUpdatesCache(t *testing.T) {
+	const v1 = `<html><body>
+		<p class="frame__chara__name">Old Name</p>
+		<p class="frame__chara__world">Faerie (Aether)</p>
+		<div class="frame__chara__face"><img src="https://img2.finalfantasyxiv.com/f/a.jpg" /></div>
+	</body></html>`
+	const v2 = `<html><body>
+		<p class="frame__chara__name">New Name</p>
+		<p class="frame__chara__world">Cactuar (Aether)</p>
+		<div class="frame__chara__face"><img src="https://img2.finalfantasyxiv.com/f/b.jpg" /></div>
+	</body></html>`
+
+	client := &countingClient{html: v1}
+	api := &FFXIVAPI{Lodestone: client, CacheTTL: time.Hour, CacheMaxEntries: 10}
+
+	first, err := api.CharacterSummaryContext(context.Background(), 42)
+	if err != nil || first.Name != "Old Name" {
+		t.Fatalf("initial fetch failed: %+v %v", first, err)
+	}
+
+	client.html = v2
+	// Normal lookup still hits cache
+	cached, err := api.CharacterSummaryContext(context.Background(), 42)
+	if err != nil || cached.Name != "Old Name" || client.calls != 1 {
+		t.Fatalf("expected cached Old Name with 1 call, got %+v calls=%d err=%v", cached, client.calls, err)
+	}
+
+	// Fresh lookup bypasses cache and updates it
+	fresh, err := api.CharacterSummaryFreshContext(context.Background(), 42)
+	if err != nil || fresh.Name != "New Name" || fresh.World != "Cactuar (Aether)" || client.calls != 2 {
+		t.Fatalf("expected fresh New Name with 2 calls, got %+v calls=%d err=%v", fresh, client.calls, err)
+	}
+
+	// Subsequent normal lookup sees updated cached value
+	after, err := api.CharacterSummaryContext(context.Background(), 42)
+	if err != nil || after.Name != "New Name" || client.calls != 2 {
+		t.Fatalf("expected updated cached New Name with still 2 calls, got %+v calls=%d err=%v", after, client.calls, err)
+	}
+}

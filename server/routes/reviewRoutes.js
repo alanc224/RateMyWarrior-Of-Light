@@ -321,8 +321,9 @@ router.post('/', writeLimiter, requireSignedIn, async (req, res) => {
         return res.status(409).json({ error: 'You have already reviewed this character.' });
     }
 
-    // Name and world come from the Lodestone, not from the request
-    const character = await ensureCharacter(cleanCharacterId);
+    // Name and world come from the Lodestone, not from the request. A stored copy is used as-is
+    // (refreshed in the background if old) so submitting never waits on the Lodestone.
+    const character = await ensureCharacter(cleanCharacterId, undefined, { background: true });
 
     try {
         await ReviewModel.create({

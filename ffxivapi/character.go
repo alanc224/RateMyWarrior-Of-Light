@@ -132,7 +132,13 @@ func (api *FFXIVAPI) Character(id int) (*Character, error) {
 
 // CharacterContext returns full character data given its ID while honoring context cancellation.
 func (api *FFXIVAPI) CharacterContext(ctx context.Context, id int) (*Character, error) {
-	return api.fetchCharacter(ctx, id, false)
+	return api.fetchCharacter(ctx, id, false, false)
+}
+
+// CharacterFreshContext fetches full character data directly from the Lodestone, bypassing the
+// in-memory parsed cache while still coalescing concurrent requests and honoring throttling.
+func (api *FFXIVAPI) CharacterFreshContext(ctx context.Context, id int) (*Character, error) {
+	return api.fetchCharacter(ctx, id, false, true)
 }
 
 func cloneCharacter(c *Character) *Character {
@@ -163,11 +169,17 @@ func summarizeCharacter(c *Character) *Character {
 // CharacterSummaryContext returns a lightweight summary copy containing only identity fields
 // (ID, Name, World, Avatar, ParsedAt), while sharing the unified parsed character cache entry.
 func (api *FFXIVAPI) CharacterSummaryContext(ctx context.Context, id int) (*Character, error) {
-	return api.fetchCharacter(ctx, id, true)
+	return api.fetchCharacter(ctx, id, true, false)
 }
 
-func (api *FFXIVAPI) fetchCharacter(ctx context.Context, id int, summaryOnly bool) (*Character, error) {
-	full, err := api.fetchFullCharacter(ctx, id)
+// CharacterSummaryFreshContext fetches a fresh character summary directly from the Lodestone,
+// bypassing the in-memory parsed cache while updating it with the new result.
+func (api *FFXIVAPI) CharacterSummaryFreshContext(ctx context.Context, id int) (*Character, error) {
+	return api.fetchCharacter(ctx, id, true, true)
+}
+
+func (api *FFXIVAPI) fetchCharacter(ctx context.Context, id int, summaryOnly bool, bypassCache bool) (*Character, error) {
+	full, err := api.fetchFullCharacter(ctx, id, bypassCache)
 	if err != nil {
 		return nil, err
 	}
@@ -177,9 +189,9 @@ func (api *FFXIVAPI) fetchCharacter(ctx context.Context, id int, summaryOnly boo
 	return cloneCharacter(full), nil
 }
 
-func (api *FFXIVAPI) fetchFullCharacter(ctx context.Context, id int) (*Character, error) {
+func (api *FFXIVAPI) fetchFullCharacter(ctx context.Context, id int, bypassCache bool) (*Character, error) {
 	cacheKey := strconv.Itoa(id)
-	if api.CacheTTL > 0 {
+	if !bypassCache && api.CacheTTL > 0 {
 		api.ensureCaches()
 		if cached, ok := api.charCache.get(cacheKey); ok {
 			return cached, nil
@@ -187,7 +199,7 @@ func (api *FFXIVAPI) fetchFullCharacter(ctx context.Context, id int) (*Character
 	}
 
 	return api.charFlight.do(ctx, cacheKey, func(workCtx context.Context) (*Character, error) {
-		if api.CacheTTL > 0 {
+		if !bypassCache && api.CacheTTL > 0 {
 			api.ensureCaches()
 			if cached, ok := api.charCache.get(cacheKey); ok {
 				return cached, nil
@@ -239,6 +251,7 @@ func (api *FFXIVAPI) fetchFullCharacter(ctx context.Context, id int) (*Character
 		}
 
 		if api.CacheTTL > 0 {
+			api.ensureCaches()
 			api.charCache.set(cacheKey, character, api.CacheTTL)
 		}
 		return character, nil

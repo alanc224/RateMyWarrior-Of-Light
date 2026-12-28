@@ -299,6 +299,40 @@ export async function syncCharacter(
   return character;
 }
 
+export interface RefreshCharacterResponse {
+  character: CharacterSummary;
+  refreshed: boolean;
+  retryAfterSeconds: number;
+}
+
+// On-demand refresh of a stored character from the Lodestone (per-character cooldown enforced server-side)
+export async function refreshCharacter(
+  id: string,
+  signal?: AbortSignal
+): Promise<RefreshCharacterResponse> {
+  const data = await apiRequestWithBody(`/api/players/${encodeURIComponent(id)}/refresh`, {
+    method: 'POST',
+    signal,
+    fallbackError: 'Could not update this character right now. Please try again later.',
+  });
+  if (!isRecord(data)) {
+    throw new Error('Received invalid character data. Please try again.');
+  }
+  const character = normalizeCharacter(data.character, id);
+  if (!character) {
+    throw new Error('Received invalid character data. Please try again.');
+  }
+  const retryAfterSeconds =
+    typeof data.retryAfterSeconds === 'number' && Number.isFinite(data.retryAfterSeconds)
+      ? Math.max(0, Math.ceil(data.retryAfterSeconds))
+      : 0;
+  return {
+    character,
+    refreshed: Boolean(data.refreshed),
+    retryAfterSeconds,
+  };
+}
+
 function isApiReview(value: unknown): value is ApiReview {
   return (
     isRecord(value) &&

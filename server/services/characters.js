@@ -5,7 +5,11 @@ const { fetchProxyJson } = require('./proxy');
 const { isValidCharacterId } = require('../utils/validation');
 const { logger } = require('../utils/logger');
 
-const CHARACTER_REFRESH_MS = 24 * 60 * 60 * 1000;
+// Portraits stay current on their own (the Lodestone keeps a stable image URL and swaps the file), so a
+// refresh only catches rare name changes / world transfers. Search results also reset this timer for free.
+const CHARACTER_REFRESH_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+// Minimum wait between manual "Update" button refreshes for the same character across all users.
+const MANUAL_REFRESH_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
 const UNREVIEWED_CHARACTER_MAX_AGE_MS = 60 * 24 * 60 * 60 * 1000; // 60 days
 const PRUNE_INITIAL_DELAY_MS = 60 * 1000; // run shortly after boot so frequent restarts still prune
 const PRUNE_INTERVAL_MS = 12 * 60 * 60 * 1000; // every 12 hours
@@ -23,9 +27,10 @@ const refreshCooldowns = new Map(); // id -> { until, error }
 let pruneCursor = null;
 
 class CharacterLookupError extends Error {
-    constructor(message, status) {
+    constructor(message, status, code = null) {
         super(message);
         this.status = status;
+        this.code = code;
         this.expose = true;
     }
 }
@@ -54,18 +59,19 @@ function getCooldown(id) {
     return entry;
 }
 
-function setCooldown(id, ms, error = null) {
+function setCooldown(id, ms, error = null, { isFailure = Boolean(error) } = {}) {
     refreshCooldowns.delete(id);
     while (refreshCooldowns.size >= MAX_COOLDOWN_ENTRIES) {
         refreshCooldowns.delete(refreshCooldowns.keys().next().value);
     }
-    refreshCooldowns.set(id, { until: Date.now() + ms, error });
+    refreshCooldowns.set(id, { until: Date.now() + ms, error, isFailure });
 }
 
 // Fetches authoritative character summary (Name, World, Avatar) from the Lodestone via the proxy
-async function fetchCharacterFromLodestone(id) {
+async function fetchCharacterFromLodestone(id, { fresh = false } = {}) {
+    const params = fresh ? { summary: '1', refresh: '1' } : { summary: '1' };
     const data = await fetchProxyJson(`/character/${id}`, {
-        params: { summary: '1' },
+        params,
         timeoutMs: 30000
     });
 
@@ -83,39 +89,122 @@ async function fetchCharacterFromLodestone(id) {
     };
 }
 
-async function refreshCharacter(id, existing) {
+function toLookupError(error, { manual = false } = {}) {
+    if (error.status === 404) {
+        return new CharacterLookupError('Character not found on the Lodestone.', 404);
+    }
+    if (error.code === 'LODESTONE_BLOCKED') {
+        return new CharacterLookupError(
+            manual
+                ? 'The Lodestone is currently blocking character updates from this site. Please try again later.'
+                : 'The Lodestone is currently blocking character lookups from this site. Please try again later.',
+            503,
+            'LODESTONE_BLOCKED'
+        );
+    }
+    if (manual && (error.status === 429 || error.status === 503)) {
+        return new CharacterLookupError('Character updates are busy right now. Please try again shortly.', 503);
+    }
+    return new CharacterLookupError(
+        manual
+            ? 'Could not update this character right now. Please try again later.'
+            : 'Could not verify this character right now. Please try again later.',
+        502
+    );
+}
+
+async function refreshCharacter(id, existing, { fresh = false, throwOnError = false } = {}) {
     try {
-        const details = await fetchCharacterFromLodestone(id);
+        const details = await fetchCharacterFromLodestone(id, { fresh });
         refreshCooldowns.delete(id);
         return await Character.findByIdAndUpdate(id, details, { returnDocument: 'after', upsert: true });
     } catch (error) {
+        const lookupError = toLookupError(error, { manual: throwOnError });
+        if (error.status !== 404) {
+            logger.error('character_lookup_failed', {
+                characterId: id,
+                code: error.code || undefined,
+                error: error.message
+            });
+        }
         if (existing) {
+            setCooldown(id, REFRESH_FAILURE_COOLDOWN_MS, lookupError, { isFailure: true });
+            if (throwOnError) {
+                throw lookupError;
+            }
             // Stale data is better than failing when the Lodestone is unavailable
-            setCooldown(id, REFRESH_FAILURE_COOLDOWN_MS);
             return existing;
         }
-        let lookupError;
-        if (error.status === 404) {
-            lookupError = new CharacterLookupError('Character not found on the Lodestone.', 404);
-        } else {
-            logger.error('character_lookup_failed', { characterId: id, error: error.message });
-            lookupError = new CharacterLookupError(
-                'Could not verify this character right now. Please try again later.',
-                502
-            );
-        }
-        setCooldown(id, MISSING_LOOKUP_COOLDOWN_MS, lookupError);
+        setCooldown(id, MISSING_LOOKUP_COOLDOWN_MS, lookupError, { isFailure: true });
         throw lookupError;
     }
 }
 
-function startRefresh(id, existing) {
+function startRefresh(id, existing, opts) {
     let pending = inFlightLookups.get(id);
     if (!pending) {
-        pending = refreshCharacter(id, existing).finally(() => inFlightLookups.delete(id));
+        pending = refreshCharacter(id, existing, opts).finally(() => inFlightLookups.delete(id));
         inFlightLookups.set(id, pending);
     }
     return pending;
+}
+
+/**
+ * Refreshes an already-stored character from the Lodestone when a user clicks "Update".
+ * Enforces a per-character cooldown (backed by both MongoDB `updatedAt` and in-memory state)
+ * so spam-clicking never sends repeat Lodestone requests.
+ * Returns null if the character is not stored (never scrapes unknown IDs).
+ */
+async function manualRefreshCharacter(id) {
+    const existing = await Character.findById(id);
+    if (!existing) return null;
+
+    const now = Date.now();
+    if (existing.updatedAt) {
+        const elapsed = now - new Date(existing.updatedAt).getTime();
+        if (elapsed >= 0 && elapsed < MANUAL_REFRESH_COOLDOWN_MS) {
+            return {
+                character: existing,
+                refreshed: false,
+                retryAfterSeconds: Math.max(1, Math.ceil((MANUAL_REFRESH_COOLDOWN_MS - elapsed) / 1000))
+            };
+        }
+    }
+
+    const cooldown = getCooldown(id);
+    if (cooldown) {
+        if (cooldown.isFailure) {
+            throw (
+                cooldown.error ||
+                new CharacterLookupError('Could not update this character recently. Please try again later.', 503)
+            );
+        }
+        return {
+            character: existing,
+            refreshed: false,
+            retryAfterSeconds: Math.max(1, Math.ceil((cooldown.until - now) / 1000))
+        };
+    }
+
+    const hadInFlight = inFlightLookups.has(id);
+    const updated = await startRefresh(id, existing, { fresh: true, throwOnError: true });
+    if (hadInFlight) {
+        // An existing background refresh may have swallowed an upstream error and recorded a failure cooldown
+        const postCooldown = getCooldown(id);
+        if (postCooldown?.isFailure) {
+            throw (
+                postCooldown.error ||
+                new CharacterLookupError('Could not update this character right now. Please try again later.', 503)
+            );
+        }
+    }
+
+    setCooldown(id, MANUAL_REFRESH_COOLDOWN_MS, null, { isFailure: false });
+    return {
+        character: updated,
+        refreshed: true,
+        retryAfterSeconds: Math.ceil(MANUAL_REFRESH_COOLDOWN_MS / 1000)
+    };
 }
 
 /**
@@ -248,6 +337,16 @@ async function pruneUnreviewedCharacters(maxAgeMs = UNREVIEWED_CHARACTER_MAX_AGE
 }
 
 function startCharacterPruner() {
+    // Off by default: stored characters power database-first search, and each is tiny.
+    // Opt back in with ENABLE_CHARACTER_PRUNING=true.
+    if (
+        String(process.env.ENABLE_CHARACTER_PRUNING || '')
+            .trim()
+            .toLowerCase() !== 'true'
+    ) {
+        return () => {};
+    }
+
     const run = () => {
         pruneUnreviewedCharacters().catch((err) => {
             logger.error('prune_unreviewed_characters_failed', { error: err.message });
@@ -265,8 +364,38 @@ function startCharacterPruner() {
     };
 }
 
+/**
+ * Looks up a character by exact full name on a specific world. FFXIV names are unique per world,
+ * so a stored match is a complete search answer. Returns null when not stored or the DB is unavailable.
+ */
+async function findStoredExactCharacter(firstName, lastName, world) {
+    if (mongoose.connection.readyState !== 1) return null;
+    const first = String(firstName || '')
+        .trim()
+        .toLowerCase();
+    const last = String(lastName || '')
+        .trim()
+        .toLowerCase();
+    const serverLower = String(world || '')
+        .trim()
+        .toLowerCase();
+    if (!first || !last || !serverLower) return null;
+    try {
+        return await Character.findOne(
+            { serverLower, firstLower: first, lastLower: last },
+            '_id name server portrait'
+        ).lean();
+    } catch (error) {
+        logger.error('stored_character_lookup_failed', { error: error.message });
+        return null;
+    }
+}
+
 module.exports = {
+    MANUAL_REFRESH_COOLDOWN_MS,
     ensureCharacter,
+    manualRefreshCharacter,
+    findStoredExactCharacter,
     upsertSearchCharacters,
     pruneUnreviewedCharacters,
     startCharacterPruner,

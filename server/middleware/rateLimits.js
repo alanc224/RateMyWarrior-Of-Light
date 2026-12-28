@@ -65,6 +65,13 @@ module.exports = {
         MINUTE,
         'Too many character lookups. Please slow down.'
     ),
+    // Caps manual "Update" button clicks per IP across characters (per-character cooldown also applies)
+    characterRefreshLimiter: createLimiter(
+        'characterRefresh',
+        5,
+        5 * MINUTE,
+        'Too many character update requests. Please try again in a few minutes.'
+    ),
     clientIpKey,
     getRateLimitStoreMode
 };

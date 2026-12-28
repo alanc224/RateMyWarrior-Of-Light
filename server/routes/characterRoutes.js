@@ -1,13 +1,15 @@
 const express = require('express');
 const { searchLimiter, worldlessSearchLimiter } = require('../middleware/rateLimits');
 const { fetchProxyJson, ProxyHttpError } = require('../services/proxy');
-const { upsertSearchCharacters } = require('../services/characters');
+const { upsertSearchCharacters, findStoredExactCharacter } = require('../services/characters');
 const { isValidSearchName, normalizeValidWorld } = require('../utils/validation');
 const { logger } = require('../utils/logger');
 const {
     makeSearchCacheKey,
     getCachedSearch,
     setCachedSearch,
+    getStoredSearch,
+    persistCachedSearch,
     getFailedSearch,
     setFailedSearch,
     inFlightSearches,
@@ -58,7 +60,8 @@ async function fetchSearchResults(cacheKey, name, world, page) {
     });
     const payload = normalizeProxyResponse(data, page);
     setCachedSearch(cacheKey, payload);
-    // Persist searched characters in MongoDB in the background (0 extra Lodestone requests)
+    // Persist search page and characters in MongoDB in the background (0 extra Lodestone requests)
+    void persistCachedSearch(cacheKey, payload);
     void upsertSearchCharacters(payload.results);
     return payload;
 }
@@ -83,6 +86,25 @@ function sendSearchError(res, error) {
         return res.status(503).json({ error: 'Character search is temporarily unavailable.' });
     }
     return res.status(502).json({ error: 'Character search failed. Please try again.' });
+}
+
+// FFXIV names are unique per world: a full "First Last" name on a specific world (not a data center or
+// worldless search) that is already stored is a complete answer, so no Lodestone request is needed.
+async function findExactStoredResult(characterName, worldName, page) {
+    if (page !== 1 || !worldName || worldName.startsWith('_dc_')) return null;
+    const parts = characterName.replace(/"/g, ' ').trim().split(/\s+/).filter(Boolean);
+    if (parts.length !== 2) return null;
+
+    const stored = await findStoredExactCharacter(parts[0], parts[1], worldName);
+    if (!stored) return null;
+    return {
+        results: [
+            { ID: stored._id, Name: stored.name, World: stored.server || worldName, Avatar: stored.portrait || '' }
+        ],
+        page: 1,
+        totalPages: 1,
+        paginated: true
+    };
 }
 
 // Character search (scraped from the Lodestone one page at a time by the proxy)
@@ -120,6 +142,19 @@ router.get('/', searchLimiter, worldlessSearchLimiter, async (req, res) => {
         recordSearchStat(true);
         return res.json(cached);
     }
+
+    const storedExact = await findExactStoredResult(characterName, worldName, page);
+    if (storedExact) {
+        recordSearchStat(true);
+        return res.json(storedExact);
+    }
+
+    const storedPage = await getStoredSearch(cacheKey);
+    if (storedPage) {
+        recordSearchStat(true);
+        return res.json(storedPage);
+    }
+
     const recentFailure = getFailedSearch(cacheKey);
     if (recentFailure) {
         return sendSearchError(res, recentFailure);

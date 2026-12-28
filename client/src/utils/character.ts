@@ -6,10 +6,11 @@ export interface CharacterSummary {
   name: string;
   server: string;
   portrait: string;
+  updatedAt?: string;
 }
 
 // Shapes in use today:
-// - stored characters from the server: { _id, name, server, portrait }
+// - stored characters from the server: { _id, name, server, portrait, updatedAt? }
 // - search suggestions / router state: { id, name, server, portrait? }
 // - search results (PlayerInfo): { id, characterName, serverName, portrait? }
 interface RawCharacter {
@@ -20,6 +21,7 @@ interface RawCharacter {
   server?: string;
   serverName?: string;
   portrait?: string;
+  updatedAt?: string;
 }
 
 // Lodestone character IDs: positive integers up to 12 digits (matches server validation)
@@ -49,6 +51,7 @@ export function normalizeCharacter(raw: unknown, fallbackId?: string): Character
       (typeof c.serverName === 'string' && c.serverName) ||
       'Unknown Server',
     portrait: typeof c.portrait === 'string' ? c.portrait : '',
+    ...(typeof c.updatedAt === 'string' && c.updatedAt ? { updatedAt: c.updatedAt } : {}),
   };
 }
 

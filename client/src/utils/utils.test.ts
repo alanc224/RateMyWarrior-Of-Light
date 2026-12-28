@@ -34,12 +34,14 @@ describe('normalizeCharacter', () => {
         _id: '12345',
         name: 'Tifa Lockhart',
         server: 'Cactuar',
+        updatedAt: '2026-12-27T12:00:00.000Z',
       })
     ).toEqual({
       id: '12345',
       name: 'Tifa Lockhart',
       server: 'Cactuar',
       portrait: '',
+      updatedAt: '2026-12-27T12:00:00.000Z',
     });
 
     expect(normalizeCharacter(null)).toBeNull();

@@ -412,9 +412,17 @@ func (h *Api) character(rw http.ResponseWriter, r *http.Request) {
 		err       error
 	)
 	summary := strings.TrimSpace(r.URL.Query().Get("summary"))
-	if summary == "1" || strings.EqualFold(summary, "true") {
+	refresh := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	isSummary := summary == "1" || strings.EqualFold(summary, "true")
+	isRefresh := refresh == "1" || strings.EqualFold(refresh, "true")
+	switch {
+	case isSummary && isRefresh:
+		character, err = h.xivapi.CharacterSummaryFreshContext(ctx, id)
+	case isSummary:
 		character, err = h.xivapi.CharacterSummaryContext(ctx, id)
-	} else {
+	case isRefresh:
+		character, err = h.xivapi.CharacterFreshContext(ctx, id)
+	default:
 		character, err = h.xivapi.CharacterContext(ctx, id)
 	}
 	if errors.Is(err, ffxivapi.ErrNotFound) {

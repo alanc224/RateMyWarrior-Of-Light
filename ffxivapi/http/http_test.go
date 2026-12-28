@@ -225,6 +225,37 @@ func TestCharacterSummaryMode(t *testing.T) {
 	}
 }
 
+func TestCharacterRefreshParamBypassesCache(t *testing.T) {
+	stub := &stubLodestoneClient{html: `<html><body>
+		<p class="frame__chara__name">Old Name</p>
+		<p class="frame__chara__world">Faerie (Aether)</p>
+		<div class="frame__chara__face"><img src="https://img2.finalfantasyxiv.com/f/a.jpg" /></div>
+	</body></html>`}
+	xiv := &ffxivapi.FFXIVAPI{Lodestone: stub, CacheTTL: time.Hour, CacheMaxEntries: 10}
+	api := NewWithApi(xiv)
+
+	if rec := do(api, http.MethodGet, "/character/42?summary=1", ""); rec.Code != http.StatusOK {
+		t.Fatalf("initial fetch failed: %d", rec.Code)
+	}
+	stub.html = `<html><body>
+		<p class="frame__chara__name">New Name</p>
+		<p class="frame__chara__world">Cactuar (Aether)</p>
+		<div class="frame__chara__face"><img src="https://img2.finalfantasyxiv.com/f/b.jpg" /></div>
+	</body></html>`
+
+	rec := do(api, http.MethodGet, "/character/42?summary=1&refresh=1", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh fetch failed: %d", rec.Code)
+	}
+	var c ffxivapi.Character
+	if err := json.Unmarshal(rec.Body.Bytes(), &c); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if c.Name != "New Name" || c.World != "Cactuar (Aether)" {
+		t.Fatalf("expected refreshed character, got %+v", c)
+	}
+}
+
 func TestUpstreamErrorMapping(t *testing.T) {
 	cases := []struct {
 		name        string

@@ -2,7 +2,13 @@ const express = require('express');
 const Character = require('../models/players');
 const Review = require('../models/reviews');
 const { requireSignedIn } = require('../middleware/auth');
-const { syncLimiter, suggestLimiter, bulkRatingsLimiter, characterLookupLimiter } = require('../middleware/rateLimits');
+const {
+    syncLimiter,
+    suggestLimiter,
+    bulkRatingsLimiter,
+    characterLookupLimiter,
+    characterRefreshLimiter
+} = require('../middleware/rateLimits');
 const {
     DATA_CENTER_WORLDS,
     isValidCharacterId,
@@ -10,7 +16,7 @@ const {
     normalizeValidWorld,
     MAX_BULK_IDS
 } = require('../utils/validation');
-const { ensureCharacter } = require('../services/characters');
+const { ensureCharacter, manualRefreshCharacter } = require('../services/characters');
 
 const router = express.Router();
 
@@ -238,11 +244,27 @@ router.post('/sync', syncLimiter, requireSignedIn, async (req, res) => {
         return res.status(400).json({ error: 'Invalid character ID.' });
     }
 
-    const character = await ensureCharacter(String(id).trim());
+    // A stored copy is returned immediately (refreshed in the background if old)
+    const character = await ensureCharacter(String(id).trim(), undefined, { background: true });
     res.json(character);
 });
 
-// Looks up an already-stored character by ID. Stale (>24h) characters are returned immediately and
+// On-demand Lodestone refresh for an already-stored character (per-character cooldown enforced).
+// Unknown IDs return 404 without scraping.
+router.post('/:id/refresh', characterRefreshLimiter, async (req, res) => {
+    const { id } = req.params;
+    if (!isValidCharacterId(id)) {
+        return res.status(400).json({ error: 'Invalid character ID.' });
+    }
+
+    const result = await manualRefreshCharacter(id.trim());
+    if (!result) {
+        return res.status(404).json({ error: 'Character not found.' });
+    }
+    res.json(result);
+});
+
+// Looks up an already-stored character by ID. Stale (>30d) characters are returned immediately and
 // refreshed from the Lodestone in the background (with failure backoff).
 // Unknown IDs return 404 without scraping so anonymous callers cannot enumerate Lodestone IDs.
 router.get('/:id', characterLookupLimiter, async (req, res) => {

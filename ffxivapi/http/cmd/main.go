@@ -25,7 +25,7 @@ const (
 	defaultMaxConcurrent      = 2
 	shutdownTimeout           = 8 * time.Second // below Docker's default 10s stop grace period
 	maxIdleConnsPerHost       = 16
-	defaultParsedCacheTTL     = 15 * time.Minute
+	defaultParsedCacheTTL     = 12 * time.Hour
 	defaultParsedCacheEntries = 1000
 )
 

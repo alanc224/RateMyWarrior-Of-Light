@@ -33,11 +33,6 @@ var (
 // parseSem bounds concurrent HTML parsing, which is CPU and allocation heavy.
 var parseSem = make(chan struct{}, max(runtime.GOMAXPROCS(0)*2, 2))
 
-type cachedSearchPage struct {
-	result *SearchPageResult
-	hadRaw bool
-}
-
 // FFXIVAPI wraps a lodestone.Client to parse FFXIV character search and profile HTML pages.
 // When CacheTTL > 0, successfully parsed Character and SearchPageResult structs are cached in
 // bounded LRU memory caches so cache hits avoid HTML decompression and DOM parsing entirely.
@@ -48,15 +43,15 @@ type FFXIVAPI struct {
 
 	cacheOnce    sync.Once
 	charCache    *parsedCache[*Character]
-	searchCache  *parsedCache[cachedSearchPage]
+	searchCache  *parsedCache[*SearchPageResult]
 	charFlight   flightGroup[*Character]
-	searchFlight flightGroup[cachedSearchPage]
+	searchFlight flightGroup[*SearchPageResult]
 }
 
 func (api *FFXIVAPI) ensureCaches() {
 	api.cacheOnce.Do(func() {
 		api.charCache = newParsedCache[*Character](api.CacheMaxEntries)
-		api.searchCache = newParsedCache[cachedSearchPage](api.CacheMaxEntries)
+		api.searchCache = newParsedCache[*SearchPageResult](api.CacheMaxEntries)
 	})
 }
 

@@ -226,17 +226,21 @@ func cloneSearchPageResult(r *SearchPageResult) *SearchPageResult {
 	return &cp
 }
 
-func (api *FFXIVAPI) fetchSingleSearchPage(ctx context.Context, lodestoneQuery string, originalQuery string, world string, page int) (*SearchPageResult, bool, error) {
+func searchPageCacheKey(lodestoneQuery string, originalQuery string, world string, page int) (string, string) {
 	query := buildQuery("/lodestone/character/", buildSearchParams(lodestoneQuery, world, page))
-	cacheKey := query + "|" + strings.ToLower(originalQuery)
+	return query, query + "|" + strings.ToLower(originalQuery)
+}
+
+func (api *FFXIVAPI) fetchSingleSearchPage(ctx context.Context, lodestoneQuery string, originalQuery string, world string, page int) (*SearchPageResult, error) {
+	query, cacheKey := searchPageCacheKey(lodestoneQuery, originalQuery, world, page)
 	if api.CacheTTL > 0 {
 		api.ensureCaches()
 		if cached, ok := api.searchCache.get(cacheKey); ok {
-			return cloneSearchPageResult(cached.result), cached.hadRaw, nil
+			return cloneSearchPageResult(cached), nil
 		}
 	}
 
-	entry, err := api.searchFlight.do(ctx, cacheKey, func(workCtx context.Context) (cachedSearchPage, error) {
+	result, err := api.searchFlight.do(ctx, cacheKey, func(workCtx context.Context) (*SearchPageResult, error) {
 		if api.CacheTTL > 0 {
 			api.ensureCaches()
 			if cached, ok := api.searchCache.get(cacheKey); ok {
@@ -246,54 +250,46 @@ func (api *FFXIVAPI) fetchSingleSearchPage(ctx context.Context, lodestoneQuery s
 
 		doc, err := api.lodestone(workCtx, query)
 		if err != nil {
-			return cachedSearchPage{}, fmt.Errorf("search page %d: %w", page, err)
+			return nil, fmt.Errorf("search page %d: %w", page, err)
 		}
 
 		if doc.Find("p.parts__zero").Length() > 0 {
-			entry := cachedSearchPage{
-				result: &SearchPageResult{
-					Results:    []SearchResult{},
-					Page:       page,
-					TotalPages: 1,
-				},
-				hadRaw: false,
+			res := &SearchPageResult{
+				Results:    []SearchResult{},
+				Page:       page,
+				TotalPages: 1,
 			}
 			if api.CacheTTL > 0 {
-				api.searchCache.set(cacheKey, entry, api.CacheTTL)
+				api.searchCache.set(cacheKey, res, api.CacheTTL)
 			}
-			return entry, nil
+			return res, nil
 		}
 
 		// A real results page always has either the "no results" marker or result entries
 		if doc.Find("a.entry__link").Length() == 0 {
-			return cachedSearchPage{}, fmt.Errorf("search page %d: %w", page, api.parseFailure(query, "no result entries or empty-result marker"))
+			return nil, fmt.Errorf("search page %d: %w", page, api.parseFailure(query, "no result entries or empty-result marker"))
 		}
 
-		entry := cachedSearchPage{
-			result: &SearchPageResult{
-				Results:    filterAndRankResults(parseCharacters(doc), originalQuery),
-				Page:       page,
-				TotalPages: parseTotalPages(doc),
-			},
-			hadRaw: true,
+		res := &SearchPageResult{
+			Results:    filterAndRankResults(parseCharacters(doc), originalQuery),
+			Page:       page,
+			TotalPages: parseTotalPages(doc),
 		}
 		if api.CacheTTL > 0 {
-			api.searchCache.set(cacheKey, entry, api.CacheTTL)
+			api.searchCache.set(cacheKey, res, api.CacheTTL)
 		}
-		return entry, nil
+		return res, nil
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return cloneSearchPageResult(entry.result), entry.hadRaw, nil
+	return cloneSearchPageResult(result), nil
 }
 
 // SearchPageContext fetches a single Lodestone search page while honoring context cancellation.
-// For 2-word queries (e.g. "Shin Sakura"), it queries Lodestone with phrase quotes ("shin sakura")
-// first so Lodestone returns ordered exact/phrase matches on page 1 instead of burying older
-// characters behind reversed/substring noise across 10+ pages. If the quoted page 1 search finds
-// no matches (e.g. an interior last-name substring like "Shin kura"), it falls back to an unquoted
-// search with our positional name filter.
+// For 2-word queries (e.g. "Shin Sakura"), it sends a single phrase-quoted query ("shin sakura")
+// so Lodestone returns ordered exact/phrase matches on page 1 without ever making a second
+// unquoted fallback request.
 // Invalid names/worlds, queries with no usable words or more than two words, and pages beyond
 // MaxSearchPages return ErrInvalidQuery.
 func (api *FFXIVAPI) SearchPageContext(ctx context.Context, characterName string, world string, page int) (*SearchPageResult, error) {
@@ -312,39 +308,24 @@ func (api *FFXIVAPI) SearchPageContext(ctx context.Context, characterName string
 	if !ok {
 		return nil, fmt.Errorf("%w: unrecognized world", ErrInvalidQuery)
 	}
-	queryParts := strings.Fields(cleanQuery)
 
-	if len(queryParts) == 2 {
-		quoted := `"` + cleanQuery + `"`
-		// Check page 1 first (0ms cache hit on subsequent pages) to decide quoted vs unquoted mode
-		// consistently across pages without double-fetching or returning mismatched page 2 results.
-		p1Res, p1HadRaw, err := api.fetchSingleSearchPage(ctx, quoted, cleanQuery, normalizedWorld, 1)
-		if err != nil {
-			return nil, err
-		}
-		quotedActive := p1HadRaw && (len(p1Res.Results) > 0 || p1Res.TotalPages > 1)
-		if quotedActive {
-			if page == 1 {
-				return p1Res, nil
-			}
-			if page > p1Res.TotalPages {
-				return &SearchPageResult{
-					Results:    []SearchResult{},
-					Page:       page,
-					TotalPages: p1Res.TotalPages,
-				}, nil
-			}
-			res, _, err := api.fetchSingleSearchPage(ctx, quoted, cleanQuery, normalizedWorld, page)
-			if err != nil {
-				return nil, err
-			}
-			return res, nil
+	lodestoneQuery := cleanQuery
+	if len(strings.Fields(cleanQuery)) == 2 {
+		lodestoneQuery = `"` + cleanQuery + `"`
+	}
+
+	// If page 1 is already cached and has fewer total pages than requested, avoid an upstream call.
+	if page > 1 && api.CacheTTL > 0 {
+		api.ensureCaches()
+		_, p1Key := searchPageCacheKey(lodestoneQuery, cleanQuery, normalizedWorld, 1)
+		if p1, ok := api.searchCache.get(p1Key); ok && page > p1.TotalPages {
+			return &SearchPageResult{
+				Results:    []SearchResult{},
+				Page:       page,
+				TotalPages: p1.TotalPages,
+			}, nil
 		}
 	}
 
-	res, _, err := api.fetchSingleSearchPage(ctx, cleanQuery, cleanQuery, normalizedWorld, page)
-	if err != nil {
-		return nil, err
-	}
-	return res, nil
+	return api.fetchSingleSearchPage(ctx, lodestoneQuery, cleanQuery, normalizedWorld, page)
 }

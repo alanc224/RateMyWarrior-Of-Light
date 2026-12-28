@@ -20,6 +20,7 @@ import { formatDate } from '../../utils/date';
 import {
   fetchCharacter,
   syncCharacter,
+  refreshCharacter,
   fetchCharacterReviews,
   deleteReview,
   submitReport,
@@ -33,6 +34,8 @@ import type { CharacterReviewStats, ReviewItem, ReviewVoteState } from '../../ty
 import type { RatingPageState } from '../../types/navigation';
 
 const REVIEWS_PAGE_SIZE = 10;
+// Matches the server's per-character manual refresh cooldown (30 minutes)
+const MANUAL_REFRESH_COOLDOWN_MS = 30 * 60 * 1000;
 
 const REGION_CODES: Record<string, string> = {
   'North America': 'na',
@@ -102,8 +105,11 @@ function CharacterDetailPage({ id }: { id: string }) {
   const [reportError, setReportError] = useState<string | null>(null);
   const [isReporting, setIsReporting] = useState(false);
   const [dismissedErrorAt, setDismissedErrorAt] = useState<number | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [refreshCooldownUntil, setRefreshCooldownUntil] = useState<number>(0);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [feedbackBanner, setFeedbackBanner] = useState<{
-    type: 'success' | 'error';
+    type: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
 
@@ -180,6 +186,23 @@ function CharacterDetailPage({ id }: { id: string }) {
   });
 
   const character = characterQuery.data ?? null;
+  const updatedAtCooldownUntil = useMemo(() => {
+    if (!character?.updatedAt) return 0;
+    const parsed = new Date(character.updatedAt).getTime();
+    return Number.isNaN(parsed) ? 0 : parsed + MANUAL_REFRESH_COOLDOWN_MS;
+  }, [character?.updatedAt]);
+  const effectiveCooldownUntil = Math.max(refreshCooldownUntil, updatedAtCooldownUntil);
+  const refreshCooldownRemainingMs = Math.max(0, effectiveCooldownUntil - nowMs);
+  const refreshCooldownMinutes =
+    refreshCooldownRemainingMs > 0 ? Math.ceil(refreshCooldownRemainingMs / 60000) : null;
+
+  const hasRefreshCooldown = refreshCooldownRemainingMs > 0;
+  useEffect(() => {
+    if (!hasRefreshCooldown) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasRefreshCooldown]);
+
   const loading = validId && !initialCharacter && (!isLoaded || characterQuery.isPending);
   const loadError = characterQuery.isError
     ? characterQuery.error instanceof Error
@@ -339,6 +362,48 @@ function CharacterDetailPage({ id }: { id: string }) {
     );
   };
 
+  const handleRefreshCharacter = async () => {
+    if (isRefreshing || refreshCooldownMinutes) return;
+    setIsRefreshing(true);
+    try {
+      const res = await refreshCharacter(character.id);
+      const changed =
+        res.character.name !== character.name || res.character.server !== character.server;
+      queryClient.setQueryData(queryKeys.character(character.id), res.character);
+      if (res.retryAfterSeconds > 0) {
+        const now = Date.now();
+        setNowMs(now);
+        setRefreshCooldownUntil(now + res.retryAfterSeconds * 1000);
+      }
+      if (res.refreshed && changed) {
+        void queryClient.invalidateQueries({ queryKey: ['search'] });
+      }
+      if (res.refreshed) {
+        setFeedbackBanner({
+          type: 'success',
+          text: 'Character details updated from the Lodestone.',
+        });
+      } else {
+        const mins = Math.max(1, Math.ceil(res.retryAfterSeconds / 60));
+        setFeedbackBanner({
+          type: 'info',
+          text: `Character was updated recently. Try again in about ${mins} min.`,
+        });
+      }
+    } catch (err) {
+      logger.error('Character refresh error:', err);
+      setFeedbackBanner({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Could not update this character right now. Please try again later.',
+      });
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
   const handleDeleteReview = async (reviewId: string) => {
     setIsDeleting(true);
     try {
@@ -417,6 +482,9 @@ function CharacterDetailPage({ id }: { id: string }) {
           onOpenFFLogs={openFFLogs}
           onOpenTomestone={openTomestone}
           onOpenLodestone={openLodestone}
+          onRefresh={handleRefreshCharacter}
+          isRefreshing={isRefreshing}
+          refreshCooldownMinutes={refreshCooldownMinutes}
         />
 
         <hr />

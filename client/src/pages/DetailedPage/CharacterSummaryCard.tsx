@@ -4,6 +4,7 @@ import iconImg from '../../assets/icon.webp';
 import lodestone from '../../assets/lodestone.png';
 import type { CharacterSummary } from '../../utils/character';
 import type { CharacterReviewStats } from '../../types/review';
+import { formatDate } from '../../utils/date';
 import { loadRatingPage, prefetchRoute } from '../../routes/lazyPages';
 
 const prefetchRatingPage = () => prefetchRoute(loadRatingPage);
@@ -19,6 +20,9 @@ interface CharacterSummaryCardProps {
   onOpenFFLogs: () => void;
   onOpenTomestone: () => void;
   onOpenLodestone: () => void;
+  onRefresh?: () => void;
+  isRefreshing?: boolean;
+  refreshCooldownMinutes?: number | null;
 }
 
 export default function CharacterSummaryCard({
@@ -30,6 +34,9 @@ export default function CharacterSummaryCard({
   onOpenFFLogs,
   onOpenTomestone,
   onOpenLodestone,
+  onRefresh,
+  isRefreshing = false,
+  refreshCooldownMinutes = null,
 }: CharacterSummaryCardProps) {
   const { totalReviews, roundedAverage, dynamicRatings, playAgainPercent, recommendPercent } =
     stats;
@@ -72,6 +79,52 @@ export default function CharacterSummaryCard({
 
         <h1 className="player-name">{character.name}</h1>
         <p className="player-blurb">Player in the {character.server} server</p>
+
+        {(character.updatedAt || onRefresh) && (
+          <div className="player-sync-row">
+            {character.updatedAt && (
+              <span className="player-last-updated">
+                Last updated {formatDate(character.updatedAt)}
+              </span>
+            )}
+            {onRefresh && (
+              <button
+                type="button"
+                className="update-character-btn"
+                disabled={isRefreshing || Boolean(refreshCooldownMinutes)}
+                title={
+                  refreshCooldownMinutes
+                    ? `Available again in about ${refreshCooldownMinutes} min`
+                    : 'Refresh character details from the Lodestone'
+                }
+                onClick={onRefresh}
+              >
+                <svg
+                  className={`update-character-btn__icon${isRefreshing ? ' update-character-btn__icon--spinning' : ''}`}
+                  viewBox="0 0 24 24"
+                  width="14"
+                  height="14"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                  <polyline points="21 3 21 9 15 9" />
+                </svg>
+                <span>
+                  {isRefreshing
+                    ? 'Updating...'
+                    : refreshCooldownMinutes
+                      ? `Updated (${refreshCooldownMinutes}m)`
+                      : 'Update'}
+                </span>
+              </button>
+            )}
+          </div>
+        )}
 
         {totalReviews > 0 && (
           <div className="stats-container">

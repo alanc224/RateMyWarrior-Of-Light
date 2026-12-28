@@ -16,6 +16,7 @@ const models = [
     require('../models/blockedEmail'),
     require('../models/stats'),
     require('../models/rateLimitHit'),
+    require('../models/searchCache'),
     require('../models/userVote')
 ];
 
