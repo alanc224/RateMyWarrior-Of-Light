@@ -234,17 +234,19 @@ test('character search answers an exact stored name on a specific world from the
         assert.equal(body.results[0].ID, '8165427');
         assert.equal(proxyCalls, 0, 'exact stored match must not reach the Lodestone');
 
-        // Not stored, worldless, data-center, or single-word searches still go to the Lodestone
-        for (const qs of [
-            'name=Shin+Nobody&world=Faerie',
-            'name=Shin+Sakura',
-            'name=Shin+Sakura&world=_dc_Aether',
-            'name=Shin&world=Faerie'
-        ]) {
+        // Missing world or data-center-only searches are rejected with 400 without hitting the Lodestone
+        for (const qs of ['name=Shin+Sakura', 'name=Shin+Sakura&world=_dc_Aether']) {
+            const res = await fetch(`${baseUrl}/api/characters?${qs}`);
+            assert.equal(res.status, 400, qs);
+        }
+        assert.equal(proxyCalls, 0);
+
+        // Unstored or single-word searches on a valid world still go to the Lodestone
+        for (const qs of ['name=Shin+Nobody&world=Faerie', 'name=Shin&world=Faerie']) {
             const res = await fetch(`${baseUrl}/api/characters?${qs}`);
             assert.equal(res.status, 200, qs);
         }
-        assert.equal(proxyCalls, 4);
+        assert.equal(proxyCalls, 2);
     });
     searchCache.clearSearchCache();
 });
@@ -1232,7 +1234,7 @@ test('GET /api/players/:id serves even stale stored characters with zero Lodesto
     });
 });
 
-test('GET /api/characters?source=local answers worldless and partial searches from MongoDB even during a Lodestone block', async (t) => {
+test('GET /api/characters?source=local answers partial searches from MongoDB with zero Lodestone calls', async (t) => {
     searchCache.clearSearchCache();
     proxy.resetProxyBlockState();
     t.after(() => proxy.resetProxyBlockState());
@@ -1278,7 +1280,7 @@ test('GET /api/characters?source=local answers worldless and partial searches fr
     });
 
     await withServer(buildTestApp(), async (baseUrl) => {
-        const localRes = await fetch(`${baseUrl}/api/characters?name=zeke+waff&world=&page=1&source=local`);
+        const localRes = await fetch(`${baseUrl}/api/characters?name=zeke&world=Faerie&page=1&source=local`);
         assert.equal(localRes.status, 200);
         const localBody = await localRes.json();
         assert.equal(localBody.source, 'local');
@@ -1286,7 +1288,7 @@ test('GET /api/characters?source=local answers worldless and partial searches fr
         assert.equal(localBody.results[0].ID, '8165427');
         assert.equal(proxyCalls, 0, 'source=local must never hit the Lodestone proxy');
 
-        const remoteRes = await fetch(`${baseUrl}/api/characters?name=zeke+waff&world=&page=1&source=lodestone`);
+        const remoteRes = await fetch(`${baseUrl}/api/characters?name=zeke&world=Faerie&page=1&source=lodestone`);
         assert.equal(remoteRes.status, 200);
         const remoteBody = await remoteRes.json();
         assert.equal(remoteBody.source, 'lodestone');

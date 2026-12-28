@@ -196,15 +196,12 @@ describe('delay', () => {
 });
 
 describe('parseCharacterIdInput', () => {
-  it('accepts plain numeric IDs and Lodestone character URLs', () => {
+  it('accepts only plain numeric Lodestone character IDs', () => {
     expect(parseCharacterIdInput('8165427')).toBe('8165427');
     expect(parseCharacterIdInput('  8165427  ')).toBe('8165427');
     expect(
       parseCharacterIdInput('https://na.finalfantasyxiv.com/lodestone/character/8165427/')
-    ).toBe('8165427');
-    expect(
-      parseCharacterIdInput('https://eu.finalfantasyxiv.com/lodestone/character/42?foo=bar')
-    ).toBe('42');
+    ).toBeNull();
     expect(parseCharacterIdInput('01234')).toBeNull();
     expect(parseCharacterIdInput('Shin Sakura')).toBeNull();
     expect(parseCharacterIdInput('')).toBeNull();

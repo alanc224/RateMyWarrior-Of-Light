@@ -2,7 +2,6 @@ const express = require('express');
 const {
     searchLimiter,
     lodestoneSearchMissLimiter,
-    worldlessSearchLimiter,
     globalLodestoneMissLimiter,
     runLimiter
 } = require('../middleware/rateLimits');
@@ -132,12 +131,12 @@ router.get('/', searchLimiter, async (req, res) => {
             error: 'Use 1 or 2 FFXIV character name words (letters, apostrophes, or hyphens, up to 15 characters each).'
         });
     }
-    if (rawWorld.length > MAX_WORLD_LENGTH) {
-        return res.status(400).json({ error: 'Invalid world name.' });
+    if (!rawWorld || rawWorld.length > MAX_WORLD_LENGTH) {
+        return res.status(400).json({ error: 'Please select a world.' });
     }
     const worldName = normalizeValidWorld(rawWorld);
-    if (worldName === null) {
-        return res.status(400).json({ error: 'Invalid world or data center name.' });
+    if (!worldName || worldName.startsWith('_dc_')) {
+        return res.status(400).json({ error: 'Please select a valid world.' });
     }
 
     let page = 1;
@@ -210,7 +209,7 @@ router.get('/', searchLimiter, async (req, res) => {
         const wasCoalesced = Boolean(pending);
         if (!pending) {
             // Only charge Lodestone-miss limiters when an actual upstream request is about to be sent
-            for (const limiter of [lodestoneSearchMissLimiter, worldlessSearchLimiter, globalLodestoneMissLimiter]) {
+            for (const limiter of [lodestoneSearchMissLimiter, globalLodestoneMissLimiter]) {
                 const allowed = await runLimiter(limiter, req, res);
                 if (!allowed) return;
             }

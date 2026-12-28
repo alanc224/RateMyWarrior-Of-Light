@@ -9,6 +9,7 @@ interface WorldSelectorProps {
   id?: string;
   ariaLabel?: string;
   ariaLabelledBy?: string;
+  clearable?: boolean;
 }
 
 function regionForWorld(worldName: string): string {
@@ -38,6 +39,7 @@ function WorldSelector({
   id,
   ariaLabel,
   ariaLabelledBy,
+  clearable = false,
 }: WorldSelectorProps) {
   const selectorId = useId();
   const valueId = `${selectorId}-value`;
@@ -256,7 +258,7 @@ function WorldSelector({
               onChange={(e) => setSearchQuery(e.target.value)}
               className="world-selector__search-input"
             />
-            {value && (
+            {clearable && value && (
               <button
                 type="button"
                 className="world-selector__clear"

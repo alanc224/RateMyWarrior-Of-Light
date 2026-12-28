@@ -29,6 +29,7 @@ function Home() {
   const [searchMode, setSearchMode] = useState<'name' | 'id'>('name');
   const [selectedWorld, setSelectedWorld] = useState('');
   const [characterName, setCharacterName] = useState('');
+  const [nameSearchError, setNameSearchError] = useState<string | null>(null);
   const [characterIdInput, setCharacterIdInput] = useState('');
   const [idLookupError, setIdLookupError] = useState<string | null>(null);
   const [isLookingUpId, setIsLookingUpId] = useState(false);
@@ -61,6 +62,7 @@ function Home() {
     idLookupControllerRef.current = null;
     setIsLookingUpId(false);
     setIdLookupError(null);
+    setNameSearchError(null);
     setSearchMode(mode);
   };
 
@@ -68,6 +70,11 @@ function Home() {
     if (!characterName.trim()) {
       return;
     }
+    if (!selectedWorld.trim()) {
+      setNameSearchError('Please select a world before searching.');
+      return;
+    }
+    setNameSearchError(null);
     navigate(buildSearchPath(characterName, selectedWorld));
   };
 
@@ -167,14 +174,17 @@ function Home() {
             <>
               <div className="search-step">
                 <span id="home-world-label" className="search-label">
-                  Select World (optional)
+                  Select World
                 </span>
                 <WorldSelector
                   id="home-world-trigger"
                   ariaLabelledBy="home-world-label"
                   value={selectedWorld}
-                  onChange={setSelectedWorld}
-                  placeholder="Any world (optional)"
+                  onChange={(world) => {
+                    setSelectedWorld(world);
+                    if (nameSearchError) setNameSearchError(null);
+                  }}
+                  placeholder="Select a world..."
                 />
               </div>
 
@@ -185,20 +195,28 @@ function Home() {
                 <CharacterSearchInput
                   id="home-character-input"
                   value={characterName}
-                  onChange={setCharacterName}
+                  onChange={(val) => {
+                    setCharacterName(val);
+                    if (nameSearchError) setNameSearchError(null);
+                  }}
                   world={selectedWorld}
                   onSubmit={handleSearch}
                   onSelectSuggestion={handleSelectSuggestion}
                   placeholder="Enter character name..."
                   inputClassName="character-input"
                 />
+                {nameSearchError && (
+                  <p className="search-id-error" role="alert">
+                    {nameSearchError}
+                  </p>
+                )}
               </div>
 
               <button
                 type="button"
                 className="primary-btn search-button"
                 onClick={handleSearch}
-                disabled={!characterName.trim()}
+                disabled={!selectedWorld.trim() || !characterName.trim()}
               >
                 Search Player
               </button>
@@ -212,11 +230,12 @@ function Home() {
                 <input
                   id="home-character-id-input"
                   type="search"
+                  inputMode="numeric"
                   enterKeyHint="search"
                   autoComplete="off"
-                  maxLength={120}
+                  maxLength={12}
                   className="character-input"
-                  placeholder="e.g. 8165427 or Lodestone URL..."
+                  placeholder="Enter character ID (e.g. 8165427)..."
                   value={characterIdInput}
                   onChange={(e) => {
                     setCharacterIdInput(e.target.value);

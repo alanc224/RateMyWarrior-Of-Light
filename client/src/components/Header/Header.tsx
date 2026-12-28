@@ -63,9 +63,10 @@ const Header = () => {
     setSearchMode(mode);
   };
 
-  // The world is optional; searching without one covers every world
   const isSearchDisabled =
-    searchMode === 'name' ? !searchName.trim() : !searchId.trim() || isLookingUpId;
+    searchMode === 'name'
+      ? !searchWorld.trim() || !searchName.trim()
+      : !searchId.trim() || isLookingUpId;
 
   const handleIdSearch = async () => {
     const parsedId = parseCharacterIdInput(searchId);
@@ -114,10 +115,16 @@ const Header = () => {
       }
       return;
     }
-    if (!isSearchDisabled) {
-      navigate(buildSearchPath(searchName, searchWorld));
-      setIsMobileSearchActive(false);
+    if (!searchName.trim()) {
+      return;
     }
+    if (!searchWorld.trim()) {
+      setIdError('Please select a world before searching.');
+      return;
+    }
+    setIdError(null);
+    navigate(buildSearchPath(searchName, searchWorld));
+    setIsMobileSearchActive(false);
   };
 
   const handleSelectSuggestion = (suggestion: CharacterSuggestion) => {
@@ -165,11 +172,12 @@ const Header = () => {
       <div className="header-search-field">
         <input
           type="search"
+          inputMode="numeric"
           enterKeyHint="search"
           autoComplete="off"
-          maxLength={120}
+          maxLength={12}
           aria-label="Lodestone Character ID"
-          placeholder="Character ID or URL..."
+          placeholder="Character ID..."
           className="header-input"
           value={searchId}
           onChange={(e) => {
@@ -189,8 +197,11 @@ const Header = () => {
     <WorldSelector
       ariaLabel="Select world"
       value={searchWorld}
-      onChange={setSearchWorld}
-      placeholder="Any world (optional)"
+      onChange={(world) => {
+        setSearchWorld(world);
+        if (idError) setIdError(null);
+      }}
+      placeholder="Select world..."
     />
   );
 

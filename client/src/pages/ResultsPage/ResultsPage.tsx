@@ -44,10 +44,12 @@ function ResultsPage() {
 
   useDocumentTitle(query ? `Search results for "${query}"` : 'Search results');
 
+  const hasRequiredParams = Boolean(query.trim() && world.trim());
+
   // Stage 1: instant local-first search against MongoDB + 12h search cache (0ms delay, 0 Lodestone hits)
   const localQuery = useQuery<SearchPageData>({
     queryKey: queryKeys.search(world, query, requestedPage, 'local'),
-    enabled: Boolean(query.trim()) && !userRequestedLodestone,
+    enabled: hasRequiredParams && !userRequestedLodestone,
     staleTime: 5 * 60 * 1000,
     gcTime: 30 * 60 * 1000,
     queryFn: async ({ signal }) => {
@@ -69,7 +71,7 @@ function ResultsPage() {
     requestedPage === 1 &&
     localQuery.data.results.length === 0;
   const shouldFetchLodestone =
-    Boolean(query.trim()) && (userRequestedLodestone || autoFallbackToLodestone);
+    hasRequiredParams && (userRequestedLodestone || autoFallbackToLodestone);
 
   // Stage 2: Lodestone search (kept behind the 1.5s anti-burst delay and 30m browser staleTime)
   const lodestoneQuery = useQuery<SearchPageData>({
@@ -128,7 +130,7 @@ function ResultsPage() {
   const hasLocalResults = Boolean(localQuery.data && localQuery.data.results.length > 0);
   // Full-screen spinner only when we have nothing to show yet (never hide stored results while checking Lodestone)
   const loading =
-    Boolean(query.trim()) &&
+    hasRequiredParams &&
     !hasLocalResults &&
     ((!userRequestedLodestone && localQuery.isPending) ||
       (shouldFetchLodestone && lodestoneQuery.isPending));
@@ -146,8 +148,12 @@ function ResultsPage() {
       : 'Failed to load characters. Please try again.'
     : null;
 
+  // Only show the local-database notice when we actually have stored results and Lodestone isn't blocked
   const isShowingLocalOnly =
-    Boolean(activeData) && activeData?.source === 'local' && !lodestoneQuery.isSuccess;
+    hasLocalResults &&
+    activeData?.source === 'local' &&
+    !lodestoneQuery.isSuccess &&
+    !isLodestoneBlocked;
   const isFetchingLodestoneMore = userRequestedLodestone && lodestoneQuery.isFetching;
 
   const isServerPaginated = activeData?.paginated ?? true;
@@ -196,6 +202,21 @@ function ResultsPage() {
   const startIndex = (currentPage - 1) * LEGACY_RESULTS_PER_PAGE;
   const endIndex = startIndex + LEGACY_RESULTS_PER_PAGE;
   const displayedResults = isServerPaginated ? results : results.slice(startIndex, endIndex);
+
+  if (!world.trim()) {
+    return (
+      <main className="results-page">
+        <div className="results-page__container">
+          <div className="results-page__no-results">
+            <p className="results-page__no-results-title">World required</p>
+            <p className="results-page__no-results-subtitle">
+              Please select a world in the search bar to search for a player.
+            </p>
+          </div>
+        </div>
+      </main>
+    );
+  }
 
   if (loading) {
     return (

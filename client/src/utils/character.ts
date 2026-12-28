@@ -26,23 +26,17 @@ interface RawCharacter {
 
 // Lodestone character IDs: positive integers up to 12 digits (matches server validation)
 const CHARACTER_ID_RE = /^[1-9]\d{0,11}$/;
-const LODESTONE_URL_ID_RE = /\/lodestone\/character\/([1-9]\d{0,11})(?:\/|\?|#|$)/i;
 
 export function isValidCharacterId(id: unknown): id is string {
   return typeof id === 'string' && CHARACTER_ID_RE.test(id);
 }
 
 /**
- * Accepts either a plain numeric Lodestone character ID ("8165427") or a pasted Lodestone
- * character URL ("https://na.finalfantasyxiv.com/lodestone/character/8165427/") and returns
- * the clean numeric ID, or null if invalid.
+ * Trims and validates a plain numeric Lodestone character ID (1-12 digits, no leading zero).
  */
 export function parseCharacterIdInput(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (CHARACTER_ID_RE.test(trimmed)) return trimmed;
-  const match = trimmed.match(LODESTONE_URL_ID_RE);
-  return match && CHARACTER_ID_RE.test(match[1]) ? match[1] : null;
+  return CHARACTER_ID_RE.test(trimmed) ? trimmed : null;
 }
 
 // Accepts search results, database records or router state and returns one consistent shape
