@@ -31,11 +31,26 @@ const { normalizeEmail, emailLookupCandidates } = require('../utils/email');
 const { isValidSearchName, normalizeValidWorld } = require('../utils/validation');
 
 const realFetch = global.fetch;
-// Mocks only requests to the fake proxy; everything else (calls to the local test server) is real
+// Mocks only requests to fake test proxies; everything else (calls to the local test server) is real
 const mockProxyFetch = (t, handler) =>
     t.mock.method(global, 'fetch', async (url, opts) =>
-        String(url).startsWith('http://proxy.test') ? handler(url, opts) : realFetch(url, opts)
+        /^http:\/\/proxy\d*\.test(\/|$)/.test(String(url)) ? handler(url, opts) : realFetch(url, opts)
     );
+
+function setTestProxyUrls(t, url1, url2) {
+    const prev1 = process.env.EXTERNAL_API_PROXY1;
+    const prev2 = process.env.EXTERNAL_API_PROXY2;
+    if (url1 === undefined) delete process.env.EXTERNAL_API_PROXY1;
+    else process.env.EXTERNAL_API_PROXY1 = url1;
+    if (url2 === undefined) delete process.env.EXTERNAL_API_PROXY2;
+    else process.env.EXTERNAL_API_PROXY2 = url2;
+    t.after(() => {
+        if (prev1 === undefined) delete process.env.EXTERNAL_API_PROXY1;
+        else process.env.EXTERNAL_API_PROXY1 = prev1;
+        if (prev2 === undefined) delete process.env.EXTERNAL_API_PROXY2;
+        else process.env.EXTERNAL_API_PROXY2 = prev2;
+    });
+}
 
 function buildTestApp() {
     const app = express();
@@ -112,7 +127,7 @@ test('ensureCharacter serves stale data in background mode and backs off after a
         fetchCalls++;
         return new Response('down', { status: 500 });
     });
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    setTestProxyUrls(t, 'http://proxy.test');
 
     // Background mode returns the stale doc immediately
     const result = await characters.ensureCharacter('777', stale, { background: true });
@@ -136,7 +151,7 @@ test('ensureCharacter serves stale data in background mode and backs off after a
 
 test('character search negatively caches upstream failures and maps 503/400', async (t) => {
     searchCache.clearSearchCache();
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    setTestProxyUrls(t, 'http://proxy.test');
     let calls = 0;
     let nextStatus = 503;
     mockProxyFetch(t, async () => {
@@ -162,7 +177,7 @@ test('character search reports a Lodestone block distinctly and negatively cache
     searchCache.clearSearchCache();
     proxy.resetProxyBlockState();
     t.after(() => proxy.resetProxyBlockState());
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    setTestProxyUrls(t, 'http://proxy.test');
     let calls = 0;
     mockProxyFetch(t, async () => {
         calls++;
@@ -196,7 +211,7 @@ test('character search answers an exact stored name on a specific world from the
     searchCache.clearSearchCache();
     proxy.resetProxyBlockState();
     t.after(() => proxy.resetProxyBlockState());
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    setTestProxyUrls(t, 'http://proxy.test');
     const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
     Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
     t.after(() => {
@@ -258,7 +273,7 @@ test('character search persists results in MongoDB and serves them after an in-m
     searchCache.clearSearchCache();
     proxy.resetProxyBlockState();
     t.after(() => proxy.resetProxyBlockState());
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    setTestProxyUrls(t, 'http://proxy.test');
     const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
     Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
     t.after(() => {
@@ -325,7 +340,7 @@ test('POST /api/players/:id/refresh updates stale characters, enforces per-chara
     characters.clearCharacterCooldowns();
     proxy.resetProxyBlockState();
     t.after(() => proxy.resetProxyBlockState());
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    setTestProxyUrls(t, 'http://proxy.test');
 
     const store = new Map([
         [
@@ -639,7 +654,7 @@ test('recently deleted users are tracked so late webhooks cannot resurrect them'
 
 test('character refresh stores sanitized portraits from the Lodestone', async (t) => {
     characters.clearCharacterCooldowns();
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    setTestProxyUrls(t, 'http://proxy.test');
     mockProxyFetch(
         t,
         async () =>
@@ -1130,16 +1145,13 @@ test('usernameIndex short-circuits empty lookups and preserves mutations during 
     reviewsService.clearUsernameIndex();
 });
 
-test('probeProxyHealth checks /status with X-Api-Key and falls back to / on 404', async (t) => {
+test('probeProxyHealth checks /status with X-Api-Key on all proxies in parallel and falls back to / on 404', async (t) => {
     proxy.resetProxyBlockState();
     t.after(() => proxy.resetProxyBlockState());
-    const prevUrl = process.env.EXTERNAL_API_PROXY;
+    setTestProxyUrls(t, 'http://proxy1.test', 'http://proxy2.test');
     const prevKey = process.env.EXTERNAL_API_KEY;
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
     process.env.EXTERNAL_API_KEY = 'secret-key-123';
     t.after(() => {
-        if (prevUrl === undefined) delete process.env.EXTERNAL_API_PROXY;
-        else process.env.EXTERNAL_API_PROXY = prevUrl;
         if (prevKey === undefined) delete process.env.EXTERNAL_API_KEY;
         else process.env.EXTERNAL_API_KEY = prevKey;
     });
@@ -1147,27 +1159,96 @@ test('probeProxyHealth checks /status with X-Api-Key and falls back to / on 404'
     const requested = [];
     mockProxyFetch(t, async (url, opts) => {
         requested.push({ url: String(url), key: opts?.headers?.['X-Api-Key'] });
-        if (String(url).endsWith('/status')) {
-            return new Response('RATE LIMITED', { status: 503 });
+        if (String(url) === 'http://proxy1.test/status') {
+            return new Response('OK', { status: 200 });
         }
-        return new Response('OK', { status: 200 });
+        if (String(url) === 'http://proxy2.test/status') {
+            return new Response('not found', { status: 404 });
+        }
+        if (String(url) === 'http://proxy2.test') {
+            return new Response('OK', { status: 200 });
+        }
+        return new Response('RATE LIMITED', { status: 503 });
     });
 
-    const status1 = await proxy.probeProxyHealth(1000);
-    assert.equal(status1, 'RATE_LIMITED');
-    assert.equal(requested[0].url, 'http://proxy.test/status');
+    // Both proxies must be probed even when proxy1 succeeds (keeps proxy2 awake too)
+    const statusOk = await proxy.probeProxyHealth(1000);
+    assert.equal(statusOk, 'ONLINE');
+    assert.deepEqual(
+        requested.map((r) => r.url),
+        ['http://proxy1.test/status', 'http://proxy2.test/status', 'http://proxy2.test']
+    );
     assert.equal(requested[0].key, 'secret-key-123');
+    assert.equal(requested[1].key, 'secret-key-123');
+
+    // Rate-limited when all configured proxies return 503
+    setTestProxyUrls(t, 'http://proxy.test');
+    mockProxyFetch(t, async () => new Response('RATE LIMITED', { status: 503 }));
+    const statusRateLimited = await proxy.probeProxyHealth(1000);
+    assert.equal(statusRateLimited, 'RATE_LIMITED');
+});
+
+test('proxyHeaders omits X-Api-Key when EXTERNAL_API_KEY is unset and multi-proxy failover avoids false global block', async (t) => {
+    proxy.resetProxyBlockState();
+    t.after(() => proxy.resetProxyBlockState());
+    setTestProxyUrls(t, 'http://proxy1.test', 'http://proxy2.test');
+    const prevKey = process.env.EXTERNAL_API_KEY;
+    delete process.env.EXTERNAL_API_KEY;
+    t.after(() => {
+        if (prevKey === undefined) delete process.env.EXTERNAL_API_KEY;
+        else process.env.EXTERNAL_API_KEY = prevKey;
+    });
+
+    assert.deepEqual(proxy.proxyHeaders(), {});
+
+    // proxy1 blocked, proxy2 offline -> does NOT persist global block pause
+    mockProxyFetch(t, async (url) => {
+        if (String(url).startsWith('http://proxy1.test')) {
+            return new Response('blocked', {
+                status: 503,
+                headers: { 'X-Lodestone-Blocked': '1', 'Retry-After': '300' }
+            });
+        }
+        throw new Error('connect ECONNREFUSED');
+    });
+    assert.equal(await proxy.probeProxyHealth(1000), 'BLOCKED');
+    assert.equal(proxy.getBlockRemainingSeconds(), 0);
+
+    // proxy1 blocked, proxy2 healthy -> fetchProxyJson fails over to proxy2 cleanly
+    mockProxyFetch(t, async (url) => {
+        if (String(url).startsWith('http://proxy1.test')) {
+            return new Response('blocked', {
+                status: 503,
+                headers: { 'X-Lodestone-Blocked': '1', 'X-Lodestone-Block-Seconds': '300' }
+            });
+        }
+        return Response.json({ results: [{ ID: 1 }], page: 1, totalPages: 1 });
+    });
+    const data = await proxy.fetchProxyJson('/character/search', { params: { name: 'Cloud' } });
+    assert.equal(data.results.length, 1);
+    assert.equal(proxy.getBlockRemainingSeconds(), 0);
+
+    // Both proxies blocked -> records global block using the shorter pause duration
+    mockProxyFetch(
+        t,
+        async (url) =>
+            new Response('blocked', {
+                status: 503,
+                headers: {
+                    'X-Lodestone-Blocked': '1',
+                    'Retry-After': String(url).startsWith('http://proxy1.test') ? '60' : '600'
+                }
+            })
+    );
+    assert.equal(await proxy.probeProxyHealth(1000), 'BLOCKED');
+    const remaining = proxy.getBlockRemainingSeconds();
+    assert.ok(remaining > 0 && remaining <= 60, `expected <= 60s min pause, got ${remaining}`);
 });
 
 test('proxy persists Lodestone block pause in MongoDB across restarts and reports BLOCKED status', async (t) => {
     proxy.resetProxyBlockState();
     t.after(() => proxy.resetProxyBlockState());
-    const prevUrl = process.env.EXTERNAL_API_PROXY;
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
-    t.after(() => {
-        if (prevUrl === undefined) delete process.env.EXTERNAL_API_PROXY;
-        else process.env.EXTERNAL_API_PROXY = prevUrl;
-    });
+    setTestProxyUrls(t, 'http://proxy.test');
 
     const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
     Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
@@ -1246,7 +1327,7 @@ test('proxy persists Lodestone block pause in MongoDB across restarts and report
 
 test('GET /api/players/:id serves even stale stored characters with zero Lodestone calls', async (t) => {
     proxy.resetProxyBlockState();
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    setTestProxyUrls(t, 'http://proxy.test');
     const veryOld = {
         _id: '5551234',
         name: 'Ancient Warrior',
@@ -1275,7 +1356,7 @@ test('GET /api/characters?source=local answers partial searches from MongoDB wit
     searchCache.clearSearchCache();
     proxy.resetProxyBlockState();
     t.after(() => proxy.resetProxyBlockState());
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    setTestProxyUrls(t, 'http://proxy.test');
     const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
     Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
     t.after(() => {
@@ -1342,7 +1423,7 @@ test('GET /api/players/lookup/:id checks MongoDB first, fetches missing IDs from
         characters.clearCharacterCooldowns();
         proxy.resetProxyBlockState();
     });
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    setTestProxyUrls(t, 'http://proxy.test');
 
     const stored = new Map([
         [
@@ -1412,7 +1493,7 @@ test('GET /api/characters rejects 1-letter names and seeds all discovered charac
     searchCache.clearSearchCache();
     proxy.resetProxyBlockState();
     t.after(() => proxy.resetProxyBlockState());
-    process.env.EXTERNAL_API_PROXY = 'http://proxy.test';
+    setTestProxyUrls(t, 'http://proxy.test');
     const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
     Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
     t.after(() => {
