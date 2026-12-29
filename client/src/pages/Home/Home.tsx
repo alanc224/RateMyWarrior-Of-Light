@@ -291,7 +291,7 @@ function Home() {
 
         {recentPlayers.length > 0 && (
           <section className="home-recent" aria-labelledby="home-recent-heading">
-            <h2 id="home-recent-heading">Recently Reviewed Warriors</h2>
+            <h2 id="home-recent-heading">Recently Reviewed Players</h2>
             <p className="home-recent__subtitle">
               Browse players already rated by the community — instant lookup.
             </p>
