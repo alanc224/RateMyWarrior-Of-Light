@@ -293,7 +293,7 @@ function Home() {
           <section className="home-recent" aria-labelledby="home-recent-heading">
             <h2 id="home-recent-heading">Recently Reviewed Players</h2>
             <p className="home-recent__subtitle">
-              Browse players already rated by the community — instant lookup.
+              Browse players recently rated by the community.
             </p>
             <div className="home-recent__grid">
               {recentPlayers.map((player) => {
