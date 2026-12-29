@@ -292,9 +292,7 @@ function Home() {
         {recentPlayers.length > 0 && (
           <section className="home-recent" aria-labelledby="home-recent-heading">
             <h2 id="home-recent-heading">Recently Reviewed Players</h2>
-            <p className="home-recent__subtitle">
-              Browse players recently rated by the community.
-            </p>
+            <p className="home-recent__subtitle">Browse players recently rated by the community.</p>
             <div className="home-recent__grid">
               {recentPlayers.map((player) => {
                 const showPortrait =
