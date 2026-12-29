@@ -50,13 +50,23 @@ const discardBody = async (response) => {
     }
 };
 
-const proxyBaseUrl = () => {
-    const raw = process.env.EXTERNAL_API_PROXY;
-    return typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+// const proxyBaseUrl = () => {
+//     const raw = process.env.EXTERNAL_API_PROXY;
+//     return typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+// };
+
+const proxyBaseUrls = () => {
+    const raws = [process.env.EXTERNAL_API_PROXY1, process.env.EXTERNAL_API_PROXY2];
+    return raws
+        .filter(raw => typeof raw === 'string')
+        .map(raw => raw.trim().replace(/\/+$/, ''))
+        .filter(Boolean);
 };
 
 // Sends the shared secret when one is configured (must match FFXIVAPI_KEY on the proxy)
-const proxyHeaders = () => (process.env.EXTERNAL_API_KEY ? { 'X-Api-Key': process.env.EXTERNAL_API_KEY } : {});
+// const proxyHeaders = () => (process.env.EXTERNAL_API_KEY ? { 'X-Api-Key': process.env.EXTERNAL_API_KEY } : {});
+
+const proxyHeaders = () => (proxyBaseUrls().length > 0 ? { 'X-Api-Key': process.env.EXTERNAL_API_KEY } : {});
 
 function parseBlockPauseMs(response) {
     const raw = response.headers.get('x-lodestone-block-seconds') || response.headers.get('retry-after') || '';
@@ -184,93 +194,225 @@ function recordLodestoneRecovery() {
 }
 
 async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
-    const base = proxyBaseUrl();
-    if (!base) {
-        throw new ProxyHttpError('EXTERNAL_API_PROXY is not configured.', 0);
+    const bases = proxyBaseUrls();
+    if (bases.length == 0) {
+        throw new ProxyHttpError('proxies are not configured.', 0);
     }
 
-    await hydrateBlockState();
-    const remainingSec = getBlockRemainingSeconds();
-    if (remainingSec > 0) {
-        throw new ProxyHttpError('Lodestone blocked the proxy request.', 503, 'LODESTONE_BLOCKED', remainingSec);
-    }
+    // await hydrateBlockState();
+    // const remainingSec = getBlockRemainingSeconds();
+    // if (remainingSec > 0) {
+    //     throw new ProxyHttpError('Lodestone blocked the proxy request.', 503, 'LODESTONE_BLOCKED', remainingSec);
+    // }
 
-    const url = new URL(`${base}${path.startsWith('/') ? path : `/${path}`}`);
-    if (params) {
-        for (const [k, v] of Object.entries(params)) {
-            if (v !== undefined && v !== null) {
-                url.searchParams.set(k, String(v));
+    // const url = new URL(`${base}${path.startsWith('/') ? path : `/${path}`}`);
+
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+    const headers = proxyHeaders();
+    let lastError = null;
+    const rejected = [];
+
+    // if (params) {
+    //     for (const [k, v] of Object.entries(params)) {
+    //         if (v !== undefined && v !== null) {
+    //             url.searchParams.set(k, String(v));
+    //         }
+    //     }
+    // }
+
+    // const response = await fetch(url, {
+    //     headers: proxyHeaders(),
+    //     signal: AbortSignal.timeout(timeoutMs)
+    // });
+
+    // if (!response.ok) {
+    //     await discardBody(response);
+    //     const blocked = response.headers.get('x-lodestone-blocked') === '1';
+    //     if (blocked) {
+    //         recordLodestoneBlock(parseBlockPauseMs(response), { isNewUpstreamBlock: true });
+    //     }
+    //     throw new ProxyHttpError(
+    //         blocked ? 'Lodestone blocked the proxy request.' : `Proxy responded with HTTP ${response.status}`,
+    //         response.status,
+    //         blocked ? 'LODESTONE_BLOCKED' : null,
+    //         blocked ? getBlockRemainingSeconds() : null
+    //     );
+    // }
+
+    for (const base of bases) {
+        const url = new URL(`${base}${normalizedPath}`);
+        if (params) {
+            for (const [k, v] of Object.entries(params)) {
+                if (v !== undefined && v !== null) {
+                    url.searchParams.set(k, String(v));
+                }
             }
         }
-    }
 
-    const response = await fetch(url, {
-        headers: proxyHeaders(),
-        signal: AbortSignal.timeout(timeoutMs)
-    });
+        try {
+            const res = await fetch(url, {
+                headers,
+                signal: AbortSignal.timeout(timeoutMs)
+            });
 
-    if (!response.ok) {
-        await discardBody(response);
-        const blocked = response.headers.get('x-lodestone-blocked') === '1';
-        if (blocked) {
-            recordLodestoneBlock(parseBlockPauseMs(response), { isNewUpstreamBlock: true });
+            if (!res.ok) {
+                await discardBody(res);
+                rejected.push({ url: base, code: res.status });
+                lastError = new ProxyHttpError(`Proxy returned HTTP ${res.status}.`, res.status);
+                continue;
+            }
+
+            let data;
+            try {
+                    data = await res.json();
+                } catch {
+                    rejected.push({ url: base, code: 502, reason: 'invalid JSON' });
+                    lastError = new ProxyHttpError('Proxy returned invalid JSON.', 502);
+                    continue;
+                }
+            if (rejected.length > 0) {
+                console.warn('Rejected proxy URLs:', rejected);
+            }
+            console.log(`Proxy succeeded: ${base}`);
+            recordLodestoneRecovery();
+            return data;
+        } catch (err) {
+            const code = err?.cause?.code || err?.code || err?.name || 'NETWORK_ERROR';
+            rejected.push({ url: base, code, reason: err?.message });
+            lastError = err;
         }
-        throw new ProxyHttpError(
-            blocked ? 'Lodestone blocked the proxy request.' : `Proxy responded with HTTP ${response.status}`,
-            response.status,
-            blocked ? 'LODESTONE_BLOCKED' : null,
-            blocked ? getBlockRemainingSeconds() : null
-        );
     }
+    console.error('All proxy URLs rejected:', rejected);
+    throw lastError ?? new ProxyHttpError('All proxy base URLs failed.', 502);
+    // if (!response) {
+    //     throw lastError ?? new Error('All proxy base URLs failed');
+    // }
 
-    recordLodestoneRecovery();
+    // recordLodestoneRecovery();
 
-    try {
-        return await response.json();
-    } catch {
-        throw new ProxyHttpError('Proxy returned invalid JSON.', 502);
-    }
+    // try {
+    //     return await response.json();
+    // } catch {
+    //     throw new ProxyHttpError('Proxy returned invalid JSON.', 502);
+    // }
 }
 
 async function runHealthProbe(timeoutMs) {
-    const url = proxyBaseUrl();
-    if (!url) {
+    const bases = proxyBaseUrls();
+    if (bases.length === 0) {
         cachedProxyStatus = 'OFFLINE';
         lastHealthCheckAt = Date.now();
         return cachedProxyStatus;
     }
 
-    try {
-        // Prefer the authenticated /status endpoint (reports Lodestone 429 cooldown without
-        // breaking Render's unauthenticated GET / liveness probe). Fall back to / on 404 for older builds.
-        let response = await fetch(`${url}/status`, {
-            headers: proxyHeaders(),
-            signal: AbortSignal.timeout(timeoutMs)
-        });
-        if (response.status === 404) {
+    await hydrateBlockState();
+
+    const headers = proxyHeaders();
+    const rejected = [];
+    let sawBlocked = false;
+    let blockedPauseMs;
+    let sawRateLimited = false;
+    let sawDegraded = false;
+
+    for (const base of bases) {
+        try {
+            let response = await fetch(`${base}/status`, {
+                headers,
+                signal: AbortSignal.timeout(timeoutMs)
+            });
+            if (response.status === 404) {
+                await discardBody(response);
+                response = await fetch(base, {
+                    signal: AbortSignal.timeout(timeoutMs)
+                });
+            }
             await discardBody(response);
-            response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+
+            if (response.headers.get('x-lodestone-blocked') === '1') {
+                sawBlocked = true;
+                blockedPauseMs = parseBlockPauseMs(response);
+                rejected.push({ url: base, code: response.status, reason: 'x-lodestone-blocked' });
+                continue;
+            }
+
+            if (response.status === 200) {
+                if (rejected.length > 0) {
+                    console.warn('Health probe rejected URLs:', rejected);
+                }
+                console.log(`Health probe succeeded: ${base}`);
+                cachedProxyStatus = Date.now() < localBlockedUntil ? 'BLOCKED' : 'ONLINE';
+                lastHealthCheckAt = Date.now();
+                return cachedProxyStatus;
+            }
+
+            rejected.push({ url: base, code: response.status });
+            if (response.status === 429 || response.status === 503) {
+                sawRateLimited = true;
+            } else {
+                sawDegraded = true;
+            }
+        } catch (error) {
+            const code = error?.cause?.code || error?.code || error?.name || 'NETWORK_ERROR';
+            rejected.push({ url: base, code, reason: error.message });
+            logger.error('proxy_health_check_failed', { url: base, code, error: error.message });
         }
-        await discardBody(response);
-        await hydrateBlockState();
-        if (response.headers.get('x-lodestone-blocked') === '1') {
-            recordLodestoneBlock(parseBlockPauseMs(response));
-            return cachedProxyStatus;
-        }
-        if (response.status === 200) {
-            cachedProxyStatus = Date.now() < localBlockedUntil ? 'BLOCKED' : 'ONLINE';
-        } else if (response.status === 429 || response.status === 503) {
-            cachedProxyStatus = 'RATE_LIMITED';
-        } else {
-            cachedProxyStatus = 'DEGRADED';
-        }
-    } catch (error) {
-        logger.error('proxy_health_check_failed', { error: error.message });
+    }
+
+    console.error('Health probe: all proxy URLs failed:', rejected);
+
+    if (sawBlocked) {
+        recordLodestoneBlock(blockedPauseMs);
+    } else if (sawRateLimited) {
+        cachedProxyStatus = 'RATE_LIMITED';
+    } else if (sawDegraded) {
+        cachedProxyStatus = 'DEGRADED';
+    } else {
         cachedProxyStatus = 'OFFLINE';
     }
+
     lastHealthCheckAt = Date.now();
     return cachedProxyStatus;
 }
+
+// async function runHealthProbe(timeoutMs) {
+//     const url = proxyBaseUrls();
+//     if (url.length == 0) {
+//         cachedProxyStatus = 'OFFLINE';
+//         lastHealthCheckAt = Date.now();
+//         return cachedProxyStatus;
+//     }
+
+//     try {
+//         // Prefer the authenticated /status endpoint (reports Lodestone 429 cooldown without
+//         // breaking Render's unauthenticated GET / liveness probe). Fall back to / on 404 for older builds.
+//         let response = await fetch(`${url}/status`, {
+//             headers: proxyHeaders(),
+//             signal: AbortSignal.timeout(timeoutMs)
+//         });
+//         if (response.status === 404) {
+//             await discardBody(response);
+//             response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+//         }
+//         await discardBody(response);
+//         await hydrateBlockState();
+//         if (response.headers.get('x-lodestone-blocked') === '1') {
+//             recordLodestoneBlock(parseBlockPauseMs(response));
+//             return cachedProxyStatus;
+//         }
+//         if (response.status === 200) {
+//             cachedProxyStatus = Date.now() < localBlockedUntil ? 'BLOCKED' : 'ONLINE';
+//         } else if (response.status === 429 || response.status === 503) {
+//             cachedProxyStatus = 'RATE_LIMITED';
+//         } else {
+//             cachedProxyStatus = 'DEGRADED';
+//         }
+//     } catch (error) {
+//         logger.error('proxy_health_check_failed', { error: error.message });
+//         cachedProxyStatus = 'OFFLINE';
+//     }
+//     lastHealthCheckAt = Date.now();
+//     return cachedProxyStatus;
+// }
 
 async function probeProxyHealth(timeoutMs = 5000) {
     if (!inFlightHealthCheck) {
@@ -295,8 +437,9 @@ async function checkProxyHealth() {
 // Keeps a sleeping proxy host awake and refreshes the cached health status at the same time
 function startProxyKeepAlive() {
     const timer = setInterval(() => {
-        if (!proxyBaseUrl()) return;
-        probeProxyHealth(10000);
+        bases = proxyBaseUrls();
+        if (bases.length == 0) return;
+        probeProxyHealth(7000);
     }, HEALTH_CACHE_MS);
     if (typeof timer.unref === 'function') {
         timer.unref();
@@ -324,7 +467,7 @@ function getBlockMetrics() {
 }
 
 module.exports = {
-    proxyBaseUrl,
+    proxyBaseUrls,
     proxyHeaders,
     fetchProxyJson,
     ProxyHttpError,

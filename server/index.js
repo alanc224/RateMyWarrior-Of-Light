@@ -119,7 +119,8 @@ function validateEnv(env = process.env) {
               'SALT',
               'CLERK_SECRET_KEY',
               'ENVIRONMENT',
-              'EXTERNAL_API_PROXY',
+              'EXTERNAL_API_PROXY1',
+              'EXTERNAL_API_PROXY2',
               'EXTERNAL_API_KEY',
               'CLERK_WEBHOOK_SECRET'
           ]
@@ -134,7 +135,8 @@ function validateEnv(env = process.env) {
     if (!isProd) {
         const missingRecommended = [
             'ENVIRONMENT',
-            'EXTERNAL_API_PROXY',
+            'EXTERNAL_API_PROXY1',
+            'EXTERNAL_API_PROXY2',
             'CLERK_WEBHOOK_SECRET',
             'EXTERNAL_API_KEY'
         ].filter((k) => !env[k]);
