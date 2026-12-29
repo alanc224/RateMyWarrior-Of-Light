@@ -15,7 +15,9 @@ let localBlockStartedAt = 0;
 let localBlockPauses = 0;
 let lastBlockDurationSec = null;
 let hydratedBlockFromDb = false;
+let hasStaleDbBlock = false;
 let inFlightBlockHydration = null;
+const perProxyBlockedUntil = new Map();
 
 class ProxyHttpError extends Error {
     constructor(message, status, code = null, retryAfterSeconds = null) {
@@ -70,6 +72,20 @@ function parseBlockPauseMs(response) {
     return DEFAULT_BLOCK_PAUSE_MS;
 }
 
+function blockAppliesToAllBases(doc, bases) {
+    if (bases.length === 0) return false;
+    const blockedList = Array.isArray(doc?.lodestoneBlockedProxies)
+        ? doc.lodestoneBlockedProxies.filter((u) => typeof u === 'string' && u.trim())
+        : [];
+    // Legacy Stats docs written before multi-proxy support had no proxy list:
+    // honor them in single-proxy mode, but don't let an old single-proxy block lock out a backup proxy.
+    if (blockedList.length === 0) {
+        return bases.length === 1;
+    }
+    const blockedSet = new Set(blockedList);
+    return bases.every((base) => blockedSet.has(base));
+}
+
 // Loads any active block pause and duration metrics from MongoDB once per process so a scraper or
 // API restart doesn't poke the Lodestone while a block is still active or lose block start timing.
 async function hydrateBlockState() {
@@ -79,26 +95,41 @@ async function hydrateBlockState() {
             try {
                 const doc = await StatsModel.findOne(
                     {},
-                    'lodestoneBlockedUntil lodestoneBlockStartedAt lodestoneBlockPauses lastBlockDurationSec'
+                    'lodestoneBlockedUntil lodestoneBlockedProxies lodestoneBlockStartedAt lodestoneBlockPauses lastBlockDurationSec'
                 ).lean();
                 hydratedBlockFromDb = true;
                 if (doc?.lodestoneBlockedUntil) {
                     const untilMs = new Date(doc.lodestoneBlockedUntil).getTime();
-                    if (Number.isFinite(untilMs) && untilMs > localBlockedUntil) {
-                        localBlockedUntil = untilMs;
-                    }
-                    if (localBlockedUntil > Date.now()) {
-                        cachedProxyStatus = 'BLOCKED';
-                        lastHealthCheckAt = Date.now();
+                    const bases = proxyBaseUrls();
+                    if (Number.isFinite(untilMs) && untilMs > Date.now()) {
+                        if (blockAppliesToAllBases(doc, bases)) {
+                            if (untilMs > localBlockedUntil) {
+                                localBlockedUntil = untilMs;
+                            }
+                            cachedProxyStatus = 'BLOCKED';
+                            lastHealthCheckAt = Date.now();
+                        } else {
+                            hasStaleDbBlock = true;
+                            logger.info('ignored_stale_proxy_block_state', {
+                                configuredProxies: bases.length,
+                                persistedBlockedProxies: Array.isArray(doc.lodestoneBlockedProxies)
+                                    ? doc.lodestoneBlockedProxies.length
+                                    : 0
+                            });
+                        }
                     }
                 }
-                if (doc?.lodestoneBlockStartedAt && !localBlockStartedAt) {
+                if (doc?.lodestoneBlockStartedAt && !localBlockStartedAt && !hasStaleDbBlock) {
                     const startedMs = new Date(doc.lodestoneBlockStartedAt).getTime();
                     if (Number.isFinite(startedMs) && startedMs > 0) {
                         localBlockStartedAt = startedMs;
                     }
                 }
-                if (typeof doc?.lodestoneBlockPauses === 'number' && doc.lodestoneBlockPauses > localBlockPauses) {
+                if (
+                    typeof doc?.lodestoneBlockPauses === 'number' &&
+                    doc.lodestoneBlockPauses > localBlockPauses &&
+                    !hasStaleDbBlock
+                ) {
                     localBlockPauses = doc.lodestoneBlockPauses;
                 }
                 if (typeof doc?.lastBlockDurationSec === 'number' && lastBlockDurationSec === null) {
@@ -114,12 +145,16 @@ async function hydrateBlockState() {
     await inFlightBlockHydration;
 }
 
-function recordLodestoneBlock(pauseMs = DEFAULT_BLOCK_PAUSE_MS, { isNewUpstreamBlock = false } = {}) {
+function recordLodestoneBlock(
+    pauseMs = DEFAULT_BLOCK_PAUSE_MS,
+    { isNewUpstreamBlock = false, blockedBases = proxyBaseUrls() } = {}
+) {
     const now = Date.now();
     const until = Math.max(localBlockedUntil, now + pauseMs);
     const pauseSeconds = Math.max(1, Math.ceil((until - now) / 1000));
     localBlockedUntil = until;
     hydratedBlockFromDb = true;
+    hasStaleDbBlock = false;
     cachedProxyStatus = 'BLOCKED';
     lastHealthCheckAt = now;
 
@@ -139,15 +174,19 @@ function recordLodestoneBlock(pauseMs = DEFAULT_BLOCK_PAUSE_MS, { isNewUpstreamB
     }
 
     if (mongoose.connection.readyState === 1) {
-        const update = {
-            $max: { lodestoneBlockedUntil: new Date(until) }
-        };
-        if (localBlockStartedAt) {
-            update.$set = {
-                lodestoneBlockStartedAt: new Date(localBlockStartedAt),
-                lodestoneBlockPauses: localBlockPauses
-            };
+        const normalizedBases = Array.isArray(blockedBases) ? blockedBases.filter(Boolean) : [];
+        const $set = {};
+        if (normalizedBases.length > 0) {
+            $set.lodestoneBlockedProxies = normalizedBases;
         }
+        if (localBlockStartedAt) {
+            $set.lodestoneBlockStartedAt = new Date(localBlockStartedAt);
+            $set.lodestoneBlockPauses = localBlockPauses;
+        }
+        const update = {
+            $max: { lodestoneBlockedUntil: new Date(until) },
+            ...(Object.keys($set).length > 0 ? { $set } : {})
+        };
         StatsModel.findOneAndUpdate({}, update, { upsert: true }).catch((error) => {
             logger.error('persist_block_state_failed', { error: error.message });
         });
@@ -155,7 +194,7 @@ function recordLodestoneBlock(pauseMs = DEFAULT_BLOCK_PAUSE_MS, { isNewUpstreamB
 }
 
 function recordLodestoneRecovery() {
-    if (!localBlockStartedAt && localBlockedUntil === 0) return;
+    if (!localBlockStartedAt && localBlockedUntil === 0 && !hasStaleDbBlock) return;
     const now = Date.now();
     const durationSeconds = localBlockStartedAt ? Math.max(1, Math.round((now - localBlockStartedAt) / 1000)) : null;
     const pauses = localBlockPauses || 1;
@@ -168,12 +207,14 @@ function recordLodestoneRecovery() {
     localBlockedUntil = 0;
     localBlockStartedAt = 0;
     localBlockPauses = 0;
+    hasStaleDbBlock = false;
     cachedProxyStatus = 'ONLINE';
     lastHealthCheckAt = now;
 
     if (mongoose.connection.readyState === 1) {
         const $set = {
             lodestoneBlockedUntil: null,
+            lodestoneBlockedProxies: [],
             lodestoneBlockStartedAt: null,
             lodestoneBlockPauses: 0
         };
@@ -195,6 +236,7 @@ async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
     await hydrateBlockState();
     const remainingSec = getBlockRemainingSeconds();
     if (remainingSec > 0) {
+        logger.warn('proxy_request_blocked_cached', { remainingSec, configuredProxies: bases.length });
         throw new ProxyHttpError('Lodestone blocked the proxy request.', 503, 'LODESTONE_BLOCKED', remainingSec);
     }
 
@@ -206,6 +248,15 @@ async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
     let minBlockedPauseMs = Infinity;
 
     for (const base of bases) {
+        const proxyBlockedUntil = perProxyBlockedUntil.get(base) || 0;
+        if (proxyBlockedUntil > Date.now()) {
+            blockedCount += 1;
+            minBlockedPauseMs = Math.min(minBlockedPauseMs, proxyBlockedUntil - Date.now());
+            rejected.push({ url: base, code: 503, reason: 'cached-lodestone-block' });
+            lastError = new ProxyHttpError('Lodestone blocked the proxy request.', 503, 'LODESTONE_BLOCKED');
+            continue;
+        }
+
         const url = new URL(`${base}${normalizedPath}`);
         if (params) {
             for (const [k, v] of Object.entries(params)) {
@@ -225,8 +276,10 @@ async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
                 await discardBody(res);
                 const blocked = res.headers.get('x-lodestone-blocked') === '1';
                 if (blocked) {
+                    const pauseMs = parseBlockPauseMs(res);
+                    perProxyBlockedUntil.set(base, Date.now() + pauseMs);
                     blockedCount += 1;
-                    minBlockedPauseMs = Math.min(minBlockedPauseMs, parseBlockPauseMs(res));
+                    minBlockedPauseMs = Math.min(minBlockedPauseMs, pauseMs);
                     rejected.push({ url: base, code: res.status, reason: 'x-lodestone-blocked' });
                     lastError = new ProxyHttpError(
                         'Lodestone blocked the proxy request.',
@@ -252,6 +305,7 @@ async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
                 continue;
             }
 
+            perProxyBlockedUntil.delete(base);
             if (rejected.length > 0) {
                 logger.warn('proxy_failover_succeeded', { url: base, rejected });
             }
@@ -270,7 +324,7 @@ async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
     logger.error('proxy_all_failed', { rejected });
 
     if (blockedCount === bases.length) {
-        recordLodestoneBlock(minBlockedPauseMs, { isNewUpstreamBlock: true });
+        recordLodestoneBlock(minBlockedPauseMs, { isNewUpstreamBlock: true, blockedBases: bases });
         throw new ProxyHttpError(
             'Lodestone blocked the proxy request.',
             503,
@@ -337,6 +391,14 @@ async function runHealthProbe(timeoutMs) {
     const headers = proxyHeaders();
     const results = await Promise.all(bases.map((base) => probeSingleProxy(base, headers, timeoutMs)));
 
+    for (const r of results) {
+        if (r.state === 'BLOCKED') {
+            perProxyBlockedUntil.set(r.base, Date.now() + r.pauseMs);
+        } else if (r.state === 'ONLINE') {
+            perProxyBlockedUntil.delete(r.base);
+        }
+    }
+
     const online = results.filter((r) => r.state === 'ONLINE');
     const rejected = results
         .filter((r) => r.state !== 'ONLINE')
@@ -356,7 +418,7 @@ async function runHealthProbe(timeoutMs) {
     const allBlocked = results.every((r) => r.state === 'BLOCKED');
     if (allBlocked) {
         const minPauseMs = Math.min(...results.map((r) => r.pauseMs));
-        recordLodestoneBlock(minPauseMs);
+        recordLodestoneBlock(minPauseMs, { blockedBases: bases });
     } else if (results.some((r) => r.state === 'BLOCKED')) {
         cachedProxyStatus = 'BLOCKED';
     } else if (results.some((r) => r.state === 'RATE_LIMITED')) {
@@ -415,7 +477,9 @@ function resetProxyBlockState() {
     localBlockPauses = 0;
     lastBlockDurationSec = null;
     hydratedBlockFromDb = false;
+    hasStaleDbBlock = false;
     inFlightBlockHydration = null;
+    perProxyBlockedUntil.clear();
     cachedProxyStatus = 'ONLINE';
     lastHealthCheckAt = 0;
 }

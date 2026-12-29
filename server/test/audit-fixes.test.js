@@ -1214,8 +1214,11 @@ test('proxyHeaders omits X-Api-Key when EXTERNAL_API_KEY is unset and multi-prox
     assert.equal(await proxy.probeProxyHealth(1000), 'BLOCKED');
     assert.equal(proxy.getBlockRemainingSeconds(), 0);
 
-    // proxy1 blocked, proxy2 healthy -> fetchProxyJson fails over to proxy2 cleanly
+    // proxy1 blocked, proxy2 healthy -> fetchProxyJson fails over to proxy2 cleanly and caches proxy1's block
+    proxy.resetProxyBlockState();
+    const calls = [];
     mockProxyFetch(t, async (url) => {
+        calls.push(String(url));
         if (String(url).startsWith('http://proxy1.test')) {
             return new Response('blocked', {
                 status: 503,
@@ -1227,8 +1230,37 @@ test('proxyHeaders omits X-Api-Key when EXTERNAL_API_KEY is unset and multi-prox
     const data = await proxy.fetchProxyJson('/character/search', { params: { name: 'Cloud' } });
     assert.equal(data.results.length, 1);
     assert.equal(proxy.getBlockRemainingSeconds(), 0);
+    // Second request skips blocked proxy1 and hits proxy2 directly
+    const data2 = await proxy.fetchProxyJson('/character/search', { params: { name: 'Tifa' } });
+    assert.equal(data2.results.length, 1);
+    assert.equal(calls.filter((u) => u.startsWith('http://proxy1.test')).length, 1);
+    assert.equal(calls.filter((u) => u.startsWith('http://proxy2.test')).length, 2);
+
+    // Legacy single-proxy block persisted in MongoDB does NOT lock out a multi-proxy setup
+    proxy.resetProxyBlockState();
+    const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+    t.after(() => {
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete mongoose.connection.readyState;
+    });
+    const staleDoc = {
+        lodestoneBlockedUntil: new Date(Date.now() + 300_000),
+        lodestoneBlockStartedAt: new Date(Date.now() - 5000),
+        lodestoneBlockPauses: 1
+    };
+    t.mock.method(StatsModel, 'findOne', () => ({ lean: async () => ({ ...staleDoc }) }));
+    t.mock.method(StatsModel, 'findOneAndUpdate', async (_filter, update) => {
+        if (update.$set) Object.assign(staleDoc, update.$set);
+        return { ...staleDoc };
+    });
+    const data3 = await proxy.fetchProxyJson('/character/search', { params: { name: 'Aerith' } });
+    assert.equal(data3.results.length, 1);
+    assert.equal(staleDoc.lodestoneBlockedUntil, null, 'successful multi-proxy call clears stale DB block');
 
     // Both proxies blocked -> records global block using the shorter pause duration
+    proxy.resetProxyBlockState();
+    t.mock.method(StatsModel, 'findOne', () => ({ lean: async () => null }));
     mockProxyFetch(
         t,
         async (url) =>
