@@ -18,7 +18,8 @@ const {
     getFailedSearch,
     setFailedSearch,
     inFlightSearches,
-    recordSearchStat
+    recordSearchStat,
+    flushStats
 } = require('../services/searchCache');
 
 const router = express.Router();
@@ -69,9 +70,20 @@ async function fetchSearchResults(cacheKey, name, world, page) {
     // the Lodestone page (up to 50) at zero extra Lodestone cost.
     const discovered =
         Array.isArray(data?.discovered) && data.discovered.length > 0 ? data.discovered : payload.results;
-    void persistCachedSearch(cacheKey, payload);
-    void upsertSearchCharacters(discovered);
+    if (process.env.VERCEL) {
+        await Promise.allSettled([persistCachedSearch(cacheKey, payload), upsertSearchCharacters(discovered)]);
+    } else {
+        void persistCachedSearch(cacheKey, payload);
+        void upsertSearchCharacters(discovered);
+    }
     return payload;
+}
+
+async function finishSearchStat(isCacheHit) {
+    recordSearchStat(isCacheHit);
+    if (process.env.VERCEL) {
+        await flushStats();
+    }
 }
 
 function sendSearchError(res, error) {
@@ -161,28 +173,28 @@ router.get('/', searchLimiter, async (req, res) => {
     const cacheKey = makeSearchCacheKey(worldName, characterName, page);
     const cached = getCachedSearch(cacheKey);
     if (cached) {
-        recordSearchStat(true);
+        await finishSearchStat(true);
         return res.json({ ...cached, source: 'lodestone' });
     }
 
     if (source !== 'lodestone') {
         const storedExact = await findExactStoredResult(characterName, worldName, page);
         if (storedExact) {
-            recordSearchStat(true);
+            await finishSearchStat(true);
             return res.json(storedExact);
         }
     }
 
     const storedPage = await getStoredSearch(cacheKey);
     if (storedPage) {
-        recordSearchStat(true);
+        await finishSearchStat(true);
         return res.json({ ...storedPage, source: 'lodestone' });
     }
 
     if (source === 'local') {
         const localResults = await searchStoredCharacters(characterName, worldName, page);
         if (localResults && localResults.results.length > 0) {
-            recordSearchStat(true);
+            await finishSearchStat(true);
             return res.json(localResults);
         }
         return res.json({
@@ -199,7 +211,7 @@ router.get('/', searchLimiter, async (req, res) => {
         const p1Key = makeSearchCacheKey(worldName, characterName, 1);
         const p1 = getCachedSearch(p1Key) || (await getStoredSearch(p1Key));
         if (p1 && page > p1.totalPages) {
-            recordSearchStat(true);
+            await finishSearchStat(true);
             return res.json({ results: [], page, totalPages: p1.totalPages, paginated: true, source: 'lodestone' });
         }
     }
@@ -227,7 +239,7 @@ router.get('/', searchLimiter, async (req, res) => {
             inFlightSearches.set(cacheKey, pending);
         }
         const payload = await pending;
-        recordSearchStat(wasCoalesced);
+        await finishSearchStat(wasCoalesced);
         res.json({ ...payload, source: 'lodestone' });
     } catch (error) {
         logger.error('proxy_search_failed', {

@@ -1290,6 +1290,52 @@ test('proxyHeaders omits X-Api-Key when EXTERNAL_API_KEY is unset and multi-prox
     assert.ok(remaining > 0 && remaining <= 60, `expected <= 60s min pause, got ${remaining}`);
 });
 
+test('fetchProxyJson round-robins across all configured proxies and skips blocked ones evenly', async (t) => {
+    proxy.resetProxyBlockState();
+    t.after(() => proxy.resetProxyBlockState());
+    setTestProxyUrls(t, 'http://proxy1.test', 'http://proxy2.test', 'http://proxy3.test');
+
+    let blockProxy1 = false;
+    const hitHosts = [];
+    mockProxyFetch(t, async (url) => {
+        const host = new URL(String(url)).origin;
+        hitHosts.push(host);
+        if (blockProxy1 && host === 'http://proxy1.test') {
+            return new Response('blocked', {
+                status: 503,
+                headers: { 'X-Lodestone-Blocked': '1', 'X-Lodestone-Block-Seconds': '300' }
+            });
+        }
+        return Response.json({ results: [], page: 1, totalPages: 1 });
+    });
+
+    // Rotates evenly across all 3 healthy proxies
+    for (let i = 0; i < 4; i++) {
+        await proxy.fetchProxyJson('/character/search', { params: { name: `Hero${i}` } });
+    }
+    assert.deepEqual(hitHosts, [
+        'http://proxy1.test',
+        'http://proxy2.test',
+        'http://proxy3.test',
+        'http://proxy1.test'
+    ]);
+
+    // When proxy1 gets blocked, failover succeeds and subsequent requests alternate evenly between proxy2 and proxy3
+    hitHosts.length = 0;
+    proxy.resetProxyBlockState();
+    blockProxy1 = true;
+    for (let i = 0; i < 4; i++) {
+        await proxy.fetchProxyJson('/character/search', { params: { name: `Failover${i}` } });
+    }
+    assert.deepEqual(hitHosts, [
+        'http://proxy1.test',
+        'http://proxy2.test',
+        'http://proxy3.test',
+        'http://proxy2.test',
+        'http://proxy3.test'
+    ]);
+});
+
 test('proxy persists Lodestone block pause in MongoDB across restarts and reports BLOCKED status', async (t) => {
     proxy.resetProxyBlockState();
     t.after(() => proxy.resetProxyBlockState());

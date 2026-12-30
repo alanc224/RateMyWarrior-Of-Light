@@ -18,6 +18,7 @@ let hydratedBlockFromDb = false;
 let hasStaleDbBlock = false;
 let inFlightBlockHydration = null;
 const perProxyBlockedUntil = new Map();
+let nextProxyIndex = 0;
 
 class ProxyHttpError extends Error {
     constructor(message, status, code = null, retryAfterSeconds = null) {
@@ -54,8 +55,8 @@ const discardBody = async (response) => {
 
 const PROXY_ENV_KEY_RE = /^EXTERNAL_API_PROXY(\d+)$/;
 
-const proxyBaseUrls = () =>
-    Object.keys(process.env)
+const proxyBaseUrls = () => {
+    const urls = Object.keys(process.env)
         .map((key) => {
             const match = PROXY_ENV_KEY_RE.exec(key);
             return match ? { key, index: Number(match[1]) } : null;
@@ -66,6 +67,23 @@ const proxyBaseUrls = () =>
         .filter((raw) => typeof raw === 'string')
         .map((raw) => raw.trim().replace(/\/+$/, ''))
         .filter(Boolean);
+    return [...new Set(urls)];
+};
+
+function orderBasesRoundRobin(bases) {
+    if (bases.length <= 1) return bases;
+    const now = Date.now();
+    let startIndex = nextProxyIndex % bases.length;
+    for (let i = 0; i < bases.length; i++) {
+        const candidate = (startIndex + i) % bases.length;
+        if ((perProxyBlockedUntil.get(bases[candidate]) || 0) <= now) {
+            startIndex = candidate;
+            break;
+        }
+    }
+    nextProxyIndex = (startIndex + 1) % bases.length;
+    return bases.slice(startIndex).concat(bases.slice(0, startIndex));
+}
 
 // Sends the shared secret when one is configured (must match FFXIVAPI_KEY on the proxy)
 const proxyHeaders = () => (process.env.EXTERNAL_API_KEY ? { 'X-Api-Key': process.env.EXTERNAL_API_KEY } : {});
@@ -249,12 +267,13 @@ async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
 
     const normalizedPath = path.startsWith('/') ? path : `/${path}`;
     const headers = proxyHeaders();
+    const orderedBases = orderBasesRoundRobin(bases);
     let lastError = null;
     const rejected = [];
     let blockedCount = 0;
     let minBlockedPauseMs = Infinity;
 
-    for (const base of bases) {
+    for (const base of orderedBases) {
         const proxyBlockedUntil = perProxyBlockedUntil.get(base) || 0;
         if (proxyBlockedUntil > Date.now()) {
             blockedCount += 1;
@@ -314,6 +333,10 @@ async function fetchProxyJson(path, { params, timeoutMs = 30000 } = {}) {
 
             perProxyBlockedUntil.delete(base);
             if (rejected.length > 0) {
+                const succeededIndex = bases.indexOf(base);
+                if (succeededIndex !== -1 && nextProxyIndex === succeededIndex) {
+                    nextProxyIndex = (succeededIndex + 1) % bases.length;
+                }
                 logger.warn('proxy_failover_succeeded', { url: base, rejected });
             }
             recordLodestoneRecovery();
@@ -487,6 +510,7 @@ function resetProxyBlockState() {
     hasStaleDbBlock = false;
     inFlightBlockHydration = null;
     perProxyBlockedUntil.clear();
+    nextProxyIndex = 0;
     cachedProxyStatus = 'ONLINE';
     lastHealthCheckAt = 0;
 }

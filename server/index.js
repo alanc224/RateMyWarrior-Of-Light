@@ -38,6 +38,32 @@ app.set('trust proxy', resolvedTrustProxy);
 const mongoURI = process.env.MONGO_URI;
 const PORT = process.env.PORT || 5001;
 const SHUTDOWN_FORCE_EXIT_MS = 15 * 1000;
+let inFlightMongoConnect = null;
+
+async function ensureMongoConnected() {
+    if (mongoose.connection.readyState === 1) return;
+    if (!mongoURI) {
+        throw new Error('MONGO_URI is not configured.');
+    }
+    if (!inFlightMongoConnect) {
+        inFlightMongoConnect = mongoose
+            .connect(mongoURI, {
+                // Avoid building indexes during live production traffic; run `npm run db:sync-indexes` on deploy
+                autoIndex: process.env.NODE_ENV !== 'production'
+            })
+            .then(() => {
+                logger.info('mongodb_connected');
+            })
+            .catch((err) => {
+                logger.error('mongodb_connect_failed', { error: err.message });
+                throw err;
+            })
+            .finally(() => {
+                inFlightMongoConnect = null;
+            });
+    }
+    await inFlightMongoConnect;
+}
 
 // Basic defensive HTTP headers on all API responses
 app.use((req, res, next) => {
@@ -68,6 +94,18 @@ app.use(
 app.get('/health', (req, res) => {
     res.status(200).send('OK');
 });
+
+// On serverless runtimes (e.g. Vercel), start() does not run; connect MongoDB lazily on API requests
+if (process.env.VERCEL) {
+    app.use('/api', async (req, res, next) => {
+        try {
+            await ensureMongoConnected();
+            next();
+        } catch (err) {
+            next(err);
+        }
+    });
+}
 
 // Webhook must be mounted before express.json() so svix can verify the raw request body
 app.use('/api/webhooks/clerk', webhookLimiter, clerkWebhookRoute);
@@ -167,13 +205,8 @@ async function start() {
     });
 
     try {
-        await mongoose.connect(mongoURI, {
-            // Avoid building indexes during live production traffic; run `npm run db:sync-indexes` on deploy
-            autoIndex: process.env.NODE_ENV !== 'production'
-        });
-        logger.info('mongodb_connected');
-    } catch (err) {
-        logger.error('mongodb_connect_failed', { error: err.message });
+        await ensureMongoConnected();
+    } catch {
         process.exit(1);
     }
 
@@ -214,4 +247,4 @@ if (require.main === module) {
     start();
 }
 
-module.exports = { app, parseTrustProxy, validateEnv };
+module.exports = { app, parseTrustProxy, validateEnv, ensureMongoConnected };
