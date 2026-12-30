@@ -37,18 +37,26 @@ const mockProxyFetch = (t, handler) =>
         /^http:\/\/proxy\d*\.test(\/|$)/.test(String(url)) ? handler(url, opts) : realFetch(url, opts)
     );
 
-function setTestProxyUrls(t, url1, url2) {
-    const prev1 = process.env.EXTERNAL_API_PROXY1;
-    const prev2 = process.env.EXTERNAL_API_PROXY2;
-    if (url1 === undefined) delete process.env.EXTERNAL_API_PROXY1;
-    else process.env.EXTERNAL_API_PROXY1 = url1;
-    if (url2 === undefined) delete process.env.EXTERNAL_API_PROXY2;
-    else process.env.EXTERNAL_API_PROXY2 = url2;
+function setTestProxyUrls(t, ...urls) {
+    const saved = new Map();
+    for (const key of Object.keys(process.env)) {
+        if (/^EXTERNAL_API_PROXY\d+$/.test(key)) {
+            saved.set(key, process.env[key]);
+            delete process.env[key];
+        }
+    }
+    const touched = new Set(saved.keys());
+    urls.forEach((url, idx) => {
+        const key = `EXTERNAL_API_PROXY${idx + 1}`;
+        touched.add(key);
+        if (url === undefined) delete process.env[key];
+        else process.env[key] = url;
+    });
     t.after(() => {
-        if (prev1 === undefined) delete process.env.EXTERNAL_API_PROXY1;
-        else process.env.EXTERNAL_API_PROXY1 = prev1;
-        if (prev2 === undefined) delete process.env.EXTERNAL_API_PROXY2;
-        else process.env.EXTERNAL_API_PROXY2 = prev2;
+        for (const key of touched) {
+            if (saved.has(key)) process.env[key] = saved.get(key);
+            else delete process.env[key];
+        }
     });
 }
 
@@ -1200,6 +1208,11 @@ test('proxyHeaders omits X-Api-Key when EXTERNAL_API_KEY is unset and multi-prox
     });
 
     assert.deepEqual(proxy.proxyHeaders(), {});
+
+    // Supports EXTERNAL_API_PROXY3+ in numeric order
+    setTestProxyUrls(t, 'http://proxy1.test/', 'http://proxy2.test/', 'http://proxy3.test/');
+    assert.deepEqual(proxy.proxyBaseUrls(), ['http://proxy1.test', 'http://proxy2.test', 'http://proxy3.test']);
+    setTestProxyUrls(t, 'http://proxy1.test', 'http://proxy2.test');
 
     // proxy1 blocked, proxy2 offline -> does NOT persist global block pause
     mockProxyFetch(t, async (url) => {

@@ -52,13 +52,20 @@ const discardBody = async (response) => {
     }
 };
 
-const proxyBaseUrls = () => {
-    const raws = [process.env.EXTERNAL_API_PROXY1, process.env.EXTERNAL_API_PROXY2];
-    return raws
+const PROXY_ENV_KEY_RE = /^EXTERNAL_API_PROXY(\d+)$/;
+
+const proxyBaseUrls = () =>
+    Object.keys(process.env)
+        .map((key) => {
+            const match = PROXY_ENV_KEY_RE.exec(key);
+            return match ? { key, index: Number(match[1]) } : null;
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.index - b.index)
+        .map(({ key }) => process.env[key])
         .filter((raw) => typeof raw === 'string')
         .map((raw) => raw.trim().replace(/\/+$/, ''))
         .filter(Boolean);
-};
 
 // Sends the shared secret when one is configured (must match FFXIVAPI_KEY on the proxy)
 const proxyHeaders = () => (process.env.EXTERNAL_API_KEY ? { 'X-Api-Key': process.env.EXTERNAL_API_KEY } : {});
