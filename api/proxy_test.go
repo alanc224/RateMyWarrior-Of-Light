@@ -22,25 +22,37 @@ func TestRestoreRewrittenRequest(t *testing.T) {
 	}{
 		{
 			name:      "root rewrite",
-			target:    "/api/index?__path=/",
+			target:    "/api/proxy?__path=/",
+			wantPath:  "/",
+			wantQuery: "",
+		},
+		{
+			name:      "double slash root rewrite",
+			target:    "/api/proxy?__path=//",
 			wantPath:  "/",
 			wantQuery: "",
 		},
 		{
 			name:      "status rewrite",
-			target:    "/api/index?__path=/status",
+			target:    "/api/proxy?__path=/status",
+			wantPath:  "/status",
+			wantQuery: "",
+		},
+		{
+			name:      "double slash status rewrite",
+			target:    "/api/proxy?__path=//status",
 			wantPath:  "/status",
 			wantQuery: "",
 		},
 		{
 			name:      "search rewrite preserves query params",
-			target:    "/api/index?__path=/character/search&name=Cloud&world=Odin&page=2",
+			target:    "/api/proxy?__path=/character/search&name=Cloud&world=Odin&page=2",
 			wantPath:  "/character/search",
 			wantQuery: "name=Cloud&page=2&world=Odin",
 		},
 		{
 			name:      "direct entrypoint defaults to root",
-			target:    "/api/index",
+			target:    "/api/proxy",
 			wantPath:  "/",
 			wantQuery: "",
 		},
@@ -73,20 +85,20 @@ func TestHandlerAuthAndRoutes(t *testing.T) {
 
 	// Public root liveness check via rewrite
 	rec := httptest.NewRecorder()
-	Handler(rec, httptest.NewRequest(http.MethodGet, "/api/index?__path=/", nil))
+	Handler(rec, httptest.NewRequest(http.MethodGet, "/api/proxy?__path=/", nil))
 	if rec.Code != http.StatusOK || rec.Body.String() != "OK" {
 		t.Fatalf("GET / via rewrite = %d %q, want 200 OK", rec.Code, rec.Body.String())
 	}
 
 	// /status without key -> 401
 	rec = httptest.NewRecorder()
-	Handler(rec, httptest.NewRequest(http.MethodGet, "/api/index?__path=/status", nil))
+	Handler(rec, httptest.NewRequest(http.MethodGet, "/api/proxy?__path=/status", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("GET /status without key = %d, want 401", rec.Code)
 	}
 
 	// /status with key -> 200 OK
-	req := httptest.NewRequest(http.MethodGet, "/api/index?__path=/status", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/proxy?__path=/status", nil)
 	req.Header.Set("X-Api-Key", "test-secret-key")
 	rec = httptest.NewRecorder()
 	Handler(rec, req)
@@ -101,7 +113,7 @@ func TestHandlerFailsClosedWithoutAPIKey(t *testing.T) {
 	t.Setenv("FFXIVAPI_ALLOW_ANONYMOUS", "")
 
 	rec := httptest.NewRecorder()
-	Handler(rec, httptest.NewRequest(http.MethodGet, "/api/index?__path=/", nil))
+	Handler(rec, httptest.NewRequest(http.MethodGet, "/api/proxy?__path=/", nil))
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 when FFXIVAPI_KEY is missing, got %d", rec.Code)
 	}

@@ -27,9 +27,9 @@ func getHandler() (*ffxivapihttp.Api, error) {
 }
 
 // restoreRewrittenRequest restores the original request path when Vercel rewrites
-// /:path* -> /api/index?__path=/:path* and strips the internal __path query param.
+// /:path* -> /api/proxy?__path=/:path* and strips the internal __path query param.
 func restoreRewrittenRequest(r *http.Request) *http.Request {
-	isEntrypoint := r.URL.Path == "/api/index" || r.URL.Path == "/api/index.go"
+	isEntrypoint := r.URL.Path == "/api/proxy" || r.URL.Path == "/api/proxy.go"
 	hasInternalParam := r.URL.Query().Has("__path")
 	if !isEntrypoint && !hasInternalParam {
 		return r
@@ -42,12 +42,7 @@ func restoreRewrittenRequest(r *http.Request) *http.Request {
 	cloned.URL.RawQuery = q.Encode()
 
 	if isEntrypoint {
-		if origPath == "" {
-			origPath = "/"
-		} else if !strings.HasPrefix(origPath, "/") {
-			origPath = "/" + origPath
-		}
-		cloned.URL.Path = origPath
+		cloned.URL.Path = "/" + strings.TrimLeft(origPath, "/")
 		cloned.URL.RawPath = ""
 	}
 	return cloned
